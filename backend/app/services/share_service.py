@@ -2,15 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core import storage
-from app.core.errors import ShareLinkInvalidError, ShareLinkNotFoundError, SharedDocumentFileNotFoundError
+from app.core.errors import SharedDocumentFileNotFoundError, ShareLinkInvalidError, ShareLinkNotFoundError
 from app.models.document import Document
 from app.models.document_share_link import DocumentShareLink
 from app.models.user import User
@@ -61,7 +60,7 @@ async def create_share_link(
 
     share_token = _generate_share_token()
     token_hash = _hash_share_token(share_token)
-    expires_at = datetime.now(timezone.utc) + timedelta(hours=expires_in_hours)
+    expires_at = datetime.now(UTC) + timedelta(hours=expires_in_hours)
 
     link = DocumentShareLink(
         workspace_id=workspace_id,
@@ -165,7 +164,7 @@ async def resolve_share_token(
     if link is None:
         raise ShareLinkNotFoundError()
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if link.is_revoked or link.expires_at <= now:
         raise ShareLinkInvalidError()
     if link.max_uses is not None and link.use_count >= link.max_uses:
@@ -214,12 +213,9 @@ async def resolve_share_token_for_download(
         share_token=share_token,
         access_event_type="share_link.downloaded",
     )
-    if link.encrypted_file_path:
-        file_path = link.encrypted_file_path
-    else:
-        file_path = document.storage_path
-
-    if not storage.file_exists(file_path):
+    file_path = link.encrypted_file_path or document.storage_path
+    if not file_path:
         raise SharedDocumentFileNotFoundError()
+    # A missing object surfaces as FileNotFoundError when the endpoint reads it.
     return document, file_path
 

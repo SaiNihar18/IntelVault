@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -44,8 +44,8 @@ class DocumentVersion(Base):
         server_default=func.now(),
     )
 
-    document: Mapped["Document"] = relationship("Document", back_populates="versions")
-    chunks: Mapped[list["DocumentChunk"]] = relationship(
+    document: Mapped[Document] = relationship("Document", back_populates="versions")
+    chunks: Mapped[list[DocumentChunk]] = relationship(
         "DocumentChunk",
         back_populates="document_version",
         cascade="all, delete-orphan",

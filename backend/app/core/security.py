@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import bcrypt
@@ -40,7 +40,7 @@ def generate_refresh_token_value() -> str:
 
 def create_access_token(*, user_id: uuid.UUID) -> tuple[str, int]:
     """Return (jwt, expires_in_seconds)."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expire = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     expires_in = int((expire - now).total_seconds())
     payload: dict[str, Any] = {
@@ -66,7 +66,7 @@ def decode_access_token(token: str) -> uuid.UUID:
             options={"require": ["exp", "sub", "type"]},
         )
     except jwt.PyJWTError:
-        raise ValueError("invalid_token")
+        raise ValueError("invalid_token") from None
 
     if payload.get("type") != "access":
         raise ValueError("wrong_token_type")
@@ -78,4 +78,4 @@ def decode_access_token(token: str) -> uuid.UUID:
     try:
         return uuid.UUID(str(sub))
     except (ValueError, TypeError):
-        raise ValueError("invalid_sub")
+        raise ValueError("invalid_sub") from None

@@ -29,6 +29,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
+import { getApiErrorMessage } from "@/lib/errors";
 
 const NAV = [
   { to: "documents", label: "Documents", icon: FileText },
@@ -71,7 +72,7 @@ export function AppLayout({
       setSettingsOpen(false);
       navigate({ to: "/workspaces" });
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail ?? "Failed to delete workspace");
+      toast.error(getApiErrorMessage(err, "Failed to delete workspace"));
     }
   }
 

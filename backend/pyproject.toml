@@ -1,0 +1,24 @@
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC"]
+ignore = [
+    "E501",   # long lines are left to the formatter's judgement
+    "B008",   # FastAPI's Depends()/File() defaults are idiomatic
+    "UP040",  # keep TypeAlias style compatible with existing code
+    "UP042",  # StrEnum changes str() output of existing enums
+    "ASYNC109",  # explicit HTTP timeouts are intentional
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "scripts", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+filterwarnings = ["ignore::DeprecationWarning:passlib.*"]

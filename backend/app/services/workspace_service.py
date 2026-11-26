@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -8,14 +10,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core import storage
 from app.core.errors import IntelVaultError
 from app.core.rbac import WorkspaceRole
-from app.core import storage
 from app.models.document import Document
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.models.workspace_membership import WorkspaceMembership
 from app.schemas.workspace import WorkspaceCreate
+from app.services import audit_service
+
+logger = logging.getLogger(__name__)
 
 
 class WorkspaceNotFoundError(IntelVaultError):
@@ -177,11 +182,18 @@ async def invite_member(
         role=role.value,
     )
     session.add(membership)
+    await audit_service.log_event(
+        session,
+        workspace_id=workspace.id,
+        event_type="member.invited",
+        actor_user_id=actor_user_id,
+        event_metadata={"member_email": user.email, "role": role.value},
+    )
     try:
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        raise WorkspaceMemberAlreadyExistsError()
+        raise WorkspaceMemberAlreadyExistsError() from None
 
     return WorkspaceMemberView(membership=membership, user_email=user.email)
 
@@ -205,7 +217,19 @@ async def update_member_role(
     if user is None:
         raise WorkspaceMemberNotFoundError()
 
+    previous_role = membership.role
     membership.role = role.value
+    await audit_service.log_event(
+        session,
+        workspace_id=workspace_id,
+        event_type="member.role_changed",
+        actor_user_id=actor_user_id,
+        event_metadata={
+            "member_email": user.email,
+            "previous_role": previous_role,
+            "new_role": role.value,
+        },
+    )
     await session.commit()
     return WorkspaceMemberView(membership=membership, user_email=user.email)
 
@@ -218,18 +242,14 @@ async def delete_workspace(
     await _ensure_owner(session, workspace_id, actor_user_id)
     workspace = await _get_workspace(session, workspace_id)
 
-    # Clean up associated physical document files in storage
     doc_results = await session.execute(
-        select(Document).where(Document.workspace_id == workspace_id)
+        select(Document.storage_path).where(Document.workspace_id == workspace_id)
     )
-    docs = doc_results.scalars().all()
-    for doc in docs:
-        if doc.storage_path:
-            try:
-                storage.delete_file(doc.storage_path)
-            except Exception:
-                pass
+    storage_paths = [path for path in doc_results.scalars().all() if path]
 
     await session.delete(workspace)
     await session.commit()
 
+    # Remove files only after the DB delete is committed.
+    for path in storage_paths:
+        await asyncio.to_thread(storage.delete_file, path)

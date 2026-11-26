@@ -45,5 +45,5 @@ class WorkspaceMembership(Base):
         server_default=func.now(),
     )
 
-    workspace: Mapped["Workspace"] = relationship("Workspace", back_populates="memberships")
-    user: Mapped["User"] = relationship("User")
+    workspace: Mapped[Workspace] = relationship("Workspace", back_populates="memberships")
+    user: Mapped[User] = relationship("User")

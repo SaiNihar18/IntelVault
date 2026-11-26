@@ -30,6 +30,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { getApiErrorMessage } from "@/lib/errors";
 
 const createShareSchema = z.object({
   expires_in_hours: z.coerce.number().min(1).max(720),
@@ -42,7 +43,8 @@ const createShareSchema = z.object({
   ),
 });
 
-type CreateShareForm = z.infer<typeof createShareSchema>;
+type CreateShareFormInput = z.input<typeof createShareSchema>;
+type CreateShareForm = z.output<typeof createShareSchema>;
 
 function iconFor(filename?: string) {
   if (!filename) return Folder;
@@ -84,7 +86,7 @@ export function SharesTab({ workspaceId }: { workspaceId: string }) {
     handleSubmit,
     formState: { errors },
     reset,
-  } = useForm<CreateShareForm>({
+  } = useForm<CreateShareFormInput, unknown, CreateShareForm>({
     resolver: zodResolver(createShareSchema),
     defaultValues: { expires_in_hours: 24, max_uses: null },
   });
@@ -167,7 +169,7 @@ export function SharesTab({ workspaceId }: { workspaceId: string }) {
       setCreateOpen(false);
       reset({ expires_in_hours: 24, max_uses: null });
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail ?? "Failed to create encrypted share link");
+      toast.error(getApiErrorMessage(err, "Failed to create encrypted share link"));
       console.error(err);
     }
   }
@@ -305,7 +307,7 @@ export function SharesTab({ workspaceId }: { workspaceId: string }) {
                               await revokeShare.mutateAsync(link.id);
                               toast.success("Share revoked");
                             } catch (err: any) {
-                              toast.error(err?.response?.data?.detail ?? "Failed to revoke share");
+                              toast.error(getApiErrorMessage(err, "Failed to revoke share"));
                             }
                           }}
                           className="inline-flex items-center gap-2 rounded-md px-3 py-2 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-base"

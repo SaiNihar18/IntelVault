@@ -1,4 +1,5 @@
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -9,12 +10,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Resolve `backend/.env` regardless of process cwd (fixes uvicorn --reload workers on Windows).
 _BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
 
+# INTELVAULT_ENV_FILE lets tests and containers point at a different env file;
+# setting it to an empty string disables .env loading entirely.
+_ENV_FILE = os.environ.get("INTELVAULT_ENV_FILE", str(_BACKEND_ROOT / ".env")) or None
+
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=str(_BACKEND_ROOT / ".env"),
+        env_file=_ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -68,6 +73,23 @@ class Settings(BaseSettings):
     RETRIEVAL_LEXICAL_WEIGHT: float = 0.25
     COHERE_API_KEY: str | None = None
     COHERE_RERANK_MODEL: str = "rerank-english-v3.0"
+
+    # Uploads
+    MAX_UPLOAD_SIZE_MB: int = 25
+
+    # In-memory rate limiting (per process). Limits are requests per minute.
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_AUTH_PER_MINUTE: int = 10
+    RATE_LIMIT_CHAT_PER_MINUTE: int = 20
+    RATE_LIMIT_UPLOAD_PER_MINUTE: int = 20
+    RATE_LIMIT_PUBLIC_SHARE_PER_MINUTE: int = 30
+    # Number of reverse proxies in front of the API that append to X-Forwarded-For.
+    # 0 = use the socket peer address directly (local development).
+    TRUSTED_PROXY_HOPS: int = 1
+
+    # A document stuck in "processing" longer than this can be re-queued
+    # (background work is lost if the server restarts mid-processing).
+    PROCESSING_STALE_AFTER_MINUTES: int = 10
 
     # Supabase Storage (optional – leave blank for local filesystem fallback)
     SUPABASE_URL: str | None = None
@@ -168,6 +190,13 @@ class Settings(BaseSettings):
     def validate_groq_request_timeout_seconds(cls, v: float) -> float:
         if v <= 0:
             raise ValueError("GROQ_REQUEST_TIMEOUT_SECONDS must be > 0")
+        return v
+
+    @field_validator("MAX_UPLOAD_SIZE_MB")
+    @classmethod
+    def validate_max_upload_size_mb(cls, v: int) -> int:
+        if v < 1 or v > 200:
+            raise ValueError("MAX_UPLOAD_SIZE_MB must be between 1 and 200")
         return v
 
     @field_validator("RETRIEVAL_TOP_K")

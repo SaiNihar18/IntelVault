@@ -80,11 +80,14 @@ def _supabase_download(object_path: str) -> bytes:
             return resp.read()
     except urllib.error.HTTPError as exc:
         body = exc.read().decode(errors="replace")
+        # Supabase reports missing objects as 404, or 400 with "not found" in the body.
+        if exc.code == 404 or (exc.code == 400 and "not found" in body.lower()):
+            raise FileNotFoundError(f"File not found: {object_path}") from exc
         logger.error(
             "supabase_download_failed",
             extra={"path": object_path, "status": exc.code, "body": body},
         )
-        raise RuntimeError(f"Supabase download failed ({exc.code}): {body}") from exc
+        raise RuntimeError(f"Supabase download failed ({exc.code})") from exc
 
 
 def _supabase_delete(object_path: str) -> None:
@@ -167,14 +170,3 @@ def delete_file(storage_path: str) -> None:
     except Exception:
         logger.exception("storage_delete_failed", extra={"path": storage_path})
 
-
-def file_exists(storage_path: str) -> bool:
-    """Return True if the file exists in storage."""
-    try:
-        if _supabase_enabled():
-            # Attempt a download to check existence (small cost, but reliable).
-            _supabase_download(storage_path.replace("\\", "/"))
-            return True
-        return Path(storage_path).is_file()
-    except Exception:
-        return False

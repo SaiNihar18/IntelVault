@@ -1,9 +1,6 @@
-import asyncio
-import json
 import logging
 import math
 import re
-import urllib.request
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -11,38 +8,35 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-
-logger = logging.getLogger(__name__)
-
-
-def _cohere_rerank(query: str, documents: list[str], api_key: str, model: str) -> list[dict]:
-    url = "https://api.cohere.com/v1/rerank"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": model,
-        "query": query,
-        "documents": documents,
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return data.get("results", [])
-    except Exception as e:
-        logger.error(f"Cohere Rerank API call failed: {e}")
-        return []
+from app.core.http import UpstreamError, request_json
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.document_version import DocumentVersion
 from app.services.embedding_service import get_embedding_provider
+
+logger = logging.getLogger(__name__)
+
+COHERE_RERANK_URL = "https://api.cohere.com/v1/rerank"
+RERANK_CANDIDATES = 20
+
+
+async def _cohere_rerank(query: str, documents: list[str]) -> list[dict]:
+    """Return Cohere rerank results, or [] so retrieval falls back to hybrid order."""
+    try:
+        body = await request_json(
+            "POST",
+            COHERE_RERANK_URL,
+            service="cohere-rerank",
+            json={"model": settings.COHERE_RERANK_MODEL, "query": query, "documents": documents},
+            headers={"Authorization": f"Bearer {settings.COHERE_API_KEY}"},
+            timeout=10.0,
+            max_retries=1,
+        )
+    except UpstreamError as exc:
+        logger.warning("cohere_rerank_failed", extra={"error": str(exc)})
+        return []
+    results = body.get("results") if isinstance(body, dict) else None
+    return results if isinstance(results, list) else []
 
 
 @dataclass(slots=True)
@@ -61,7 +55,7 @@ class RetrievedChunk:
 
 
 def _cosine_similarity(left: list[float], right: list[float]) -> float:
-    dot = sum(a * b for a, b in zip(left, right))
+    dot = sum(a * b for a, b in zip(left, right, strict=False))
     left_norm = math.sqrt(sum(a * a for a in left))
     right_norm = math.sqrt(sum(b * b for b in right))
     if left_norm == 0 or right_norm == 0:
@@ -138,7 +132,7 @@ async def retrieve_relevant_chunks(
     effective_min_score = min_score if min_score is not None else settings.RETRIEVAL_MIN_SCORE
     lexical_weight = settings.RETRIEVAL_LEXICAL_WEIGHT
 
-    query_embedding = get_embedding_provider().embed_texts([question])[0]
+    query_embedding = (await get_embedding_provider().embed_texts([question]))[0]
     query_norm = math.sqrt(sum(a * a for a in query_embedding))
     scored: list[RetrievedChunk] = []
 
@@ -146,15 +140,15 @@ async def retrieve_relevant_chunks(
 
     for chunk_id, embedding, content, chunk_metadata, doc_id, doc_filename, version_number in rows:
         metadata = dict(chunk_metadata or {})
-        
+
         # Inlined cosine similarity using precomputed query norm for speed
-        dot = sum(a * b for a, b in zip(query_embedding, embedding))
+        dot = sum(a * b for a, b in zip(query_embedding, embedding, strict=False))
         right_norm = math.sqrt(sum(b * b for b in embedding))
         similarity = (dot / (query_norm * right_norm)) if (query_norm > 0 and right_norm > 0) else 0.0
 
         lexical_score = _lexical_overlap_score(question, content)
         hybrid_score = ((1.0 - lexical_weight) * similarity) + (lexical_weight * lexical_score)
-        
+
         page_number = metadata.get("page_number")
         source_type = metadata.get("source_type")
         retrieved_chunk = RetrievedChunk(
@@ -180,20 +174,10 @@ async def retrieve_relevant_chunks(
         scored = all_chunks_for_docs
 
     scored.sort(key=lambda item: item.score, reverse=True)
-    candidates = scored[:20]
+    candidates = scored[:RERANK_CANDIDATES]
 
     if settings.COHERE_API_KEY and candidates:
-        api_key = settings.COHERE_API_KEY
-        model = settings.COHERE_RERANK_MODEL
-        doc_texts = [c.content for c in candidates]
-
-        results = await asyncio.to_thread(
-            _cohere_rerank,
-            query=question,
-            documents=doc_texts,
-            api_key=api_key,
-            model=model,
-        )
+        results = await _cohere_rerank(question, [c.content for c in candidates])
 
         if results:
             reranked: list[RetrievedChunk] = []

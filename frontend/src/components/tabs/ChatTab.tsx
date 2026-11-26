@@ -23,9 +23,12 @@ import {
   useDeleteChatSession,
   useRenameChatSession,
   type ChatMessage,
+  type ChatSession,
 } from "@/hooks/api";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
+import { getApiErrorMessage } from "@/lib/errors";
+import { ACCEPT_ATTRIBUTE, validateUpload } from "@/lib/uploads";
 
 function relTime(s: string) {
   const d = new Date(s);
@@ -41,7 +44,7 @@ function relTime(s: string) {
 
 export function ChatTab({ workspaceId }: { workspaceId: string }) {
   const { data: sessions } = useChatSessions(workspaceId);
-  const sessionsArray = Array.isArray(sessions) ? sessions : (sessions as any)?.sessions ?? [];
+  const sessionsArray: ChatSession[] = sessions ?? [];
   const [activeSession, setActiveSession] = useState<string | null>(null);
   const [hasSelectedInitial, setHasSelectedInitial] = useState(false);
   const { data: messages } = useChatMessages(workspaceId, activeSession);
@@ -97,8 +100,10 @@ export function ChatTab({ workspaceId }: { workspaceId: string }) {
         document_ids: selectedDocs.length > 0 ? selectedDocs : undefined,
       });
       if (!activeSession) setActiveSession(res.chat_session_id);
-    } catch {
-      /* surface via toast happens in caller if needed */
+    } catch (err) {
+      // Put the question back so the user does not lose it.
+      setInput((current) => current || q);
+      toast.error(getApiErrorMessage(err, "Could not get an answer. Please try again."));
     } finally {
       setPendingQuestion(null);
     }
@@ -438,12 +443,18 @@ export function ChatTab({ workspaceId }: { workspaceId: string }) {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".pdf,.txt,.md,.csv,.json,.py,.log,.png,.jpg,.jpeg,.webp"
+                accept={ACCEPT_ATTRIBUTE}
                 className="hidden"
                 onChange={async (e) => {
                   const files = e.target.files;
                   if (!files || files.length === 0) return;
                   const file = files[0];
+                  e.target.value = "";
+                  const problem = validateUpload(file);
+                  if (problem) {
+                    toast.error(problem);
+                    return;
+                  }
                   try {
                     toast.promise(uploadDoc.mutateAsync(file), {
                       loading: `Uploading ${file.name} to workspace...`,
@@ -451,7 +462,7 @@ export function ChatTab({ workspaceId }: { workspaceId: string }) {
                         setSelectedDocs((prev) => [...prev, res.document.id]);
                         return `Uploaded and attached ${file.name}`;
                       },
-                      error: (err) => err?.response?.data?.detail ?? `Failed to upload ${file.name}`
+                      error: (err) => getApiErrorMessage(err, `Failed to upload ${file.name}`)
                     });
                   } catch {
                     // Handled in promise

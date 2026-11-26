@@ -28,6 +28,7 @@ It's built as two independently deployable pieces: a FastAPI backend that owns a
 - [API surface](#api-surface)
 - [Project layout](#project-layout)
 - [Running it locally](#running-it-locally)
+- [Testing](#testing)
 - [Configuration reference](#configuration-reference)
 - [Deploying](#deploying)
 - [License](#license)
@@ -43,11 +44,14 @@ It's built as two independently deployable pieces: a FastAPI backend that owns a
 | OCR fallback | Pages with little or no extractable text run through Gemini Vision first, then Tesseract, so scanned pages and screenshots still get indexed. |
 | RAG chat | Questions are answered from retrieved chunks only. Greetings and general-knowledge questions skip retrieval and are answered directly, without fake citations. |
 | Hybrid retrieval | Cosine similarity over embeddings blended with lexical keyword overlap, with an optional Cohere rerank pass on the top candidates. |
-| Document versioning | Re-processing a document creates a new version; retrieval always reads from the latest ready version. |
+| Document versioning | Retrying or re-indexing a document creates a new version; retrieval always reads from the latest ready version. |
 | Share links | Per-document, token-based links with an expiry time and an optional max-use count. No account needed to open one. |
 | Role-based access | Four roles per workspace (owner, analyst, reviewer, guest), each mapped to a fixed permission set enforced on every endpoint. |
-| Audit log | Every upload, share, invite, role change and chat query is recorded per workspace with the actor and timestamp. |
-| Row-level security | Postgres RLS is enabled on every table at startup as a defense-in-depth layer under the app-level checks. |
+| Audit log | Uploads, deletions, re-processing, shares, invites, role changes and chat queries are recorded per workspace with the actor and timestamp. |
+| Upload validation | Extension allowlist, size cap, and a magic-byte check so a renamed binary is rejected before it is stored. Duplicate files in a workspace are detected by checksum. |
+| Resilience | All AI provider calls are async with exponential backoff. A provider outage returns a clear 503 instead of a fake answer, and a failed document can be retried from the UI. |
+| Rate limiting | Per-IP limits on auth and public share links, per-user limits on chat and uploads. |
+| Row-level security | RLS is enabled with no policies, which blocks Supabase's auto-generated public Data API from reading any table. The backend connects as the table owner, so API authorization comes from the RBAC checks on every route. |
 
 ## Architecture
 
@@ -155,6 +159,8 @@ sequenceDiagram
 | Groq (LLaMA / GPT-OSS) | Chat completions |
 | Cohere | Optional reranking of retrieved chunks |
 | PyJWT + bcrypt | Access/refresh token auth, password hashing |
+| httpx | Async client for every AI provider call, with shared retry and backoff |
+| pytest + Ruff + GitHub Actions | Unit and API tests against real Postgres, linting, CI |
 | Render | Backend hosting |
 
 ## Access control
@@ -190,6 +196,7 @@ All routes are mounted under `/api/v1`. Full interactive docs are available at `
 | PATCH | `/workspaces/{id}/members/{userId}/role` | Change a member's role |
 | DELETE | `/workspaces/{id}` | Delete a workspace |
 | POST | `/workspaces/{id}/documents` | Upload a document, kicks off async processing |
+| POST | `/workspaces/{id}/documents/{docId}/reprocess` | Retry a failed document or re-index a ready one |
 | GET | `/workspaces/{id}/documents` | List documents in a workspace |
 | GET | `/workspaces/{id}/documents/{docId}/download` | Download the original file |
 | DELETE | `/workspaces/{id}/documents/{docId}` | Delete a document |
@@ -215,6 +222,8 @@ IntelVault/
 │   │   ├── services/              # Business logic: parsing, chunking, retrieval, chat
 │   │   └── main.py                # App factory, middleware, startup migrations
 │   ├── alembic/                   # Migration scripts
+│   ├── scripts/                   # Maintenance scripts (re-embedding)
+│   ├── tests/                     # pytest: unit tests + API tests against Postgres
 │   └── requirements.txt
 └── frontend/
     ├── src/
@@ -270,6 +279,33 @@ npm run dev
 
 Frontend runs at `http://localhost:5173`.
 
+## Testing
+
+Backend tests live in `backend/tests`. Unit tests need nothing external. API tests run the real Alembic migrations against a **disposable** Postgres database, which they wipe on every run, so never point them at a database you care about.
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+
+ruff check .
+pytest -q                     # unit tests only; API tests are skipped
+
+# Full suite, against a throwaway database
+TEST_DATABASE_URL=postgresql+asyncpg://postgres@localhost:5432/intelvault_test pytest -q
+```
+
+Tests never read `backend/.env` and mock every HTTP call, so they cost nothing and never touch Supabase or a model API.
+
+Frontend checks:
+
+```bash
+cd frontend
+npm run typecheck
+npm run build
+```
+
+GitHub Actions runs all of the above on every push and pull request (`.github/workflows/ci.yml`).
+
 ## Configuration reference
 
 Every setting below lives in [`backend/app/core/config.py`](backend/app/core/config.py) and has a matching entry in `backend/.env.example`.
@@ -281,7 +317,7 @@ Every setting below lives in [`backend/app/core/config.py`](backend/app/core/con
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | Refresh token lifetime |
 | `LLM_PROVIDER` | `deterministic` | `deterministic` (no API calls, for offline testing) or `groq` |
-| `GEMINI_API_KEY` | empty | Enables real embeddings and vision OCR; falls back to deterministic hashed embeddings if unset |
+| `GEMINI_API_KEY` | empty | Enables real embeddings and vision OCR. If unset, hash-based vectors are used for offline development only, and the server logs a warning. |
 | `GROQ_API_KEY` | empty | Required when `LLM_PROVIDER=groq` |
 | `ENABLE_OCR` | `false` | Runs OCR on PDF pages with little extractable text |
 | `CHUNK_SIZE_CHARS` / `CHUNK_OVERLAP_CHARS` | `1200` / `200` | Chunking window for embeddings |
@@ -290,6 +326,11 @@ Every setting below lives in [`backend/app/core/config.py`](backend/app/core/con
 | `RETRIEVAL_LEXICAL_WEIGHT` | `0.25` | Weight given to keyword overlap vs. cosine similarity |
 | `COHERE_API_KEY` | empty | Optional reranking pass over the top 20 candidates |
 | `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` | empty | Leave blank to store files on local disk instead |
+| `MAX_UPLOAD_SIZE_MB` | `25` | Per-file upload limit |
+| `RATE_LIMIT_ENABLED` | `true` | Toggles the in-memory rate limiter |
+| `RATE_LIMIT_*_PER_MINUTE` | `10` / `20` / `20` / `30` | Auth, chat, upload and public-share limits |
+| `TRUSTED_PROXY_HOPS` | `1` | Reverse proxies in front of the API, used to find the client IP. Use `0` locally. |
+| `PROCESSING_STALE_AFTER_MINUTES` | `10` | After this, a document stuck in processing can be retried |
 
 ## Deploying
 

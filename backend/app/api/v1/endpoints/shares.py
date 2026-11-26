@@ -1,25 +1,29 @@
 from __future__ import annotations
 
+import asyncio
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status, File, UploadFile
+from fastapi import APIRouter, Depends, File, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db, require_workspace_permission
 from app.core import storage
-from app.core.errors import ShareLinkNotFoundError
+from app.core.config import settings
+from app.core.errors import SharedDocumentFileNotFoundError, ShareLinkNotFoundError
+from app.core.files import content_disposition, read_upload_limited
 from app.core.permissions import Permission
+from app.core.rate_limit import public_share_rate_limit
 from app.models.document_share_link import DocumentShareLink
 from app.models.user import User
 from app.models.workspace_membership import WorkspaceMembership
 from app.schemas.share import (
+    SharedDocumentAccessResponse,
     ShareLinkCreateRequest,
     ShareLinkCreateResponse,
     ShareLinkListResponse,
     ShareLinkPublic,
-    SharedDocumentAccessResponse,
 )
 from app.services import share_service
 
@@ -108,10 +112,12 @@ async def upload_encrypted_share_file(
     if link is None:
         raise ShareLinkNotFoundError()
 
-    # Read uploaded bytes and store via the unified storage layer.
-    file_bytes = await file.read()
+    try:
+        file_bytes = await read_upload_limited(file, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024)
+    finally:
+        await file.close()
     relative_key = f"shares/{share_link_id}/encrypted_payload"
-    stored_path = storage.store_file(relative_key, file_bytes)
+    stored_path = await asyncio.to_thread(storage.store_file, relative_key, file_bytes)
 
     link.encrypted_file_path = stored_path
     await session.commit()
@@ -120,7 +126,11 @@ async def upload_encrypted_share_file(
     return ShareLinkPublic.model_validate(link)
 
 
-@router.get("/shares/{share_token}", response_model=SharedDocumentAccessResponse)
+@router.get(
+    "/shares/{share_token}",
+    response_model=SharedDocumentAccessResponse,
+    dependencies=[Depends(public_share_rate_limit)],
+)
 async def access_shared_document(
     share_token: str,
     session: AsyncSession = Depends(get_db),
@@ -131,7 +141,7 @@ async def access_shared_document(
     return SharedDocumentAccessResponse(document=document)
 
 
-@router.get("/shares/{share_token}/download")
+@router.get("/shares/{share_token}/download", dependencies=[Depends(public_share_rate_limit)])
 async def download_shared_document(
     share_token: str,
     session: AsyncSession = Depends(get_db),
@@ -140,11 +150,12 @@ async def download_shared_document(
         session,
         share_token=share_token,
     )
-    file_bytes = storage.read_file(storage_path)
+    try:
+        file_bytes = await asyncio.to_thread(storage.read_file, storage_path)
+    except FileNotFoundError:
+        raise SharedDocumentFileNotFoundError() from None
     return Response(
         content=file_bytes,
         media_type=document.content_type or "application/octet-stream",
-        headers={
-            "Content-Disposition": f'attachment; filename="{document.filename}"',
-        },
+        headers={"Content-Disposition": content_disposition(document.filename)},
     )

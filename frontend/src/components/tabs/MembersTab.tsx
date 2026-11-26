@@ -30,6 +30,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
+import { getApiErrorMessage } from "@/lib/errors";
 
 const ROLES: WorkspaceRole[] = ["owner", "analyst", "reviewer", "guest"];
 
@@ -87,7 +88,7 @@ export function MembersTab({ workspaceId }: { workspaceId: string }) {
       setInviteOpen(false);
       reset({ role: "guest" });
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail ?? "Failed to invite member");
+      toast.error(getApiErrorMessage(err, "Failed to invite member"));
     }
   }
 
@@ -197,7 +198,7 @@ export function MembersTab({ workspaceId }: { workspaceId: string }) {
                     await updateRole.mutateAsync({ userId: m.user_id, role });
                     toast.success("Role updated");
                   } catch (err: any) {
-                    toast.error(err?.response?.data?.detail ?? "Failed to update role");
+                    toast.error(getApiErrorMessage(err, "Failed to update role"));
                   }
                 }}
               />

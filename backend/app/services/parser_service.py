@@ -7,6 +7,7 @@ import fitz
 
 from app.core.config import settings
 from app.core.errors import IntelVaultError
+from app.core.files import IMAGE_EXTENSIONS, PDF_EXTENSIONS, TEXT_EXTENSIONS
 from app.services.ocr_service import run_ocr_on_image_bytes
 
 
@@ -122,7 +123,7 @@ def parse_document(*, file_path: str, filename: str, file_bytes: bytes | None = 
     path = Path(file_path)
     suffix = path.suffix.lower()
 
-    if suffix in {".txt", ".md", ".csv", ".json", ".py", ".log"}:
+    if suffix in TEXT_EXTENSIONS:
         if file_bytes is not None:
             raw_text = file_bytes.decode("utf-8", errors="ignore")
         else:
@@ -141,10 +142,10 @@ def parse_document(*, file_path: str, filename: str, file_bytes: bytes | None = 
             metadata={"parser": "plain_text", "ocr_enabled": False, "page_count": 1},
         )
 
-    if suffix == ".pdf":
+    if suffix in PDF_EXTENSIONS:
         return _parse_pdf(str(path), filename=filename, file_bytes=file_bytes)
 
-    if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+    if suffix in IMAGE_EXTENSIONS:
         if file_bytes is None:
             file_bytes = path.read_bytes()
         text = sanitize_text(run_ocr_on_image_bytes(file_bytes, filename=filename)).strip()

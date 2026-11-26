@@ -44,13 +44,13 @@ class Workspace(Base):
         onupdate=func.now(),
     )
 
-    created_by_user: Mapped["User"] = relationship("User")
-    memberships: Mapped[list["WorkspaceMembership"]] = relationship(
+    created_by_user: Mapped[User] = relationship("User")
+    memberships: Mapped[list[WorkspaceMembership]] = relationship(
         "WorkspaceMembership",
         back_populates="workspace",
         cascade="all, delete-orphan",
     )
-    documents: Mapped[list["Document"]] = relationship(
+    documents: Mapped[list[Document]] = relationship(
         "Document",
         back_populates="workspace",
         cascade="all, delete-orphan",

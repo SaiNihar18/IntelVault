@@ -1,21 +1,22 @@
 import asyncio
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+# Import models so Base.metadata is populated for autogenerate.
+import app.models  # noqa: F401, E402
+from alembic import context
 from app.core.config import settings
 from app.db.base import Base
 
-# Import models so Base.metadata is populated for autogenerate.
-import app.models  # noqa: F401, E402
-
 config = context.config
 
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+# When the app runs migrations at startup it already configured logging;
+# fileConfig() would otherwise disable every existing app logger.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

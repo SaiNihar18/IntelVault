@@ -34,14 +34,14 @@ const avatarColors = [
 
 export function AuditTab({ workspaceId }: { workspaceId: string }) {
   const { data: entries, isLoading } = useAuditLog(workspaceId);
-  const entriesArray = Array.isArray(entries) ? entries : (entries as any)?.events ?? [];
+  const entriesArray: AuditEntry[] = entries ?? [];
   const [query, setQuery] = useState("");
   const [filterType, setFilterType] = useState("all");
   const [page, setPage] = useState(1);
   const pageSize = 25;
 
   const eventTypes = useMemo(() => {
-    return [...new Set(entriesArray.map((e: any) => e.event_type))];
+    return [...new Set(entriesArray.map((e) => e.event_type))];
   }, [entriesArray]);
 
   const filtered = useMemo(() => {

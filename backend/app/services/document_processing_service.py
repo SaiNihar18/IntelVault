@@ -6,17 +6,31 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 
-from app.core.config import settings
 from app.core import storage
+from app.core.config import settings
+from app.core.errors import ExternalServiceError, IntelVaultError
+from app.db.session import async_session_maker
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.document_version import DocumentVersion
 from app.services.chunking_service import ChunkCandidate, chunk_segments
 from app.services.embedding_service import get_embedding_provider
 from app.services.parser_service import parse_document, sanitize_text
-from app.db.session import async_session_maker
 
 logger = logging.getLogger(__name__)
+
+MAX_ERROR_MESSAGE_CHARS = 500
+
+
+def _user_facing_error(exc: Exception) -> str:
+    """A short, safe message for the UI. Full details only go to the server log."""
+    if isinstance(exc, ExternalServiceError):
+        return f"{exc.message} Use Retry to process this document again."
+    if isinstance(exc, IntelVaultError):
+        return exc.message[:MAX_ERROR_MESSAGE_CHARS]
+    if isinstance(exc, FileNotFoundError):
+        return "The stored file could not be found. Try uploading it again."
+    return f"Processing failed ({type(exc).__name__}). Use Retry, or check server logs if it keeps failing."
 
 
 def _sanitize_data(val: object) -> object:
@@ -106,11 +120,10 @@ async def process_document(document_id: UUID) -> None:
             await session.flush()
 
             clean_contents = [sanitize_text(candidate.content) for candidate in candidates]
-            embeddings = await asyncio.to_thread(
-                get_embedding_provider().embed_texts,
-                clean_contents,
-            )
-            for idx, (content, candidate, embedding) in enumerate(zip(clean_contents, candidates, embeddings)):
+            embeddings = await get_embedding_provider().embed_texts(clean_contents)
+            if len(embeddings) != len(clean_contents):
+                raise RuntimeError("embedding count does not match chunk count")
+            for idx, (content, candidate, embedding) in enumerate(zip(clean_contents, candidates, embeddings, strict=True)):
                 session.add(
                     DocumentChunk(
                         document_id=document.id,
@@ -134,11 +147,11 @@ async def process_document(document_id: UUID) -> None:
                 "document_processing_failed",
                 extra={"document_id": str(document_id), "error": str(exc)},
             )
-            import traceback
-            error_msg = sanitize_text(f"{type(exc).__name__}: {str(exc)}\n{traceback.format_exc()}")
+            error_msg = sanitize_text(_user_facing_error(exc))
             try:
                 await session.rollback()
-                failed_doc = await session.get(Document, document_id)
+                # populate_existing: the identity map still holds the pre-rollback object.
+                failed_doc = await session.get(Document, document_id, populate_existing=True)
                 if failed_doc is not None:
                     failed_doc.status = "failed"
                     failed_doc.error_message = error_msg

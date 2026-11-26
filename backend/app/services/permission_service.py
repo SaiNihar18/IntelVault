@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import PermissionDeniedError, WorkspaceMemberRequiredError
-from app.core.permissions import Permission, ROLE_PERMISSIONS
+from app.core.permissions import ROLE_PERMISSIONS, Permission
 from app.models.workspace_membership import WorkspaceMembership
 
 

@@ -57,6 +57,7 @@ export interface DocumentItem {
   file_size_bytes: number;
   checksum_sha256: string;
   status: "uploaded" | "processing" | "ready" | "failed" | string;
+  error_message?: string | null;
   created_at: string;
   updated_at: string;
   // Compatibility aliases for older UI code.
@@ -255,6 +256,20 @@ export function useDeleteDocument(workspaceId: string) {
     mutationFn: async (id: string) => {
       await apiClient.delete(`/workspaces/${workspaceId}/documents/${id}`);
     },
+    onSuccess: () => qc.invalidateQueries({ queryKey: docKeys.list(workspaceId) }),
+  });
+}
+
+/** Retry a failed document, or re-index a ready one (creates a new version). */
+export function useReprocessDocument(workspaceId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: string) =>
+      (
+        await apiClient.post<DocumentItem>(
+          `/workspaces/${workspaceId}/documents/${id}/reprocess`,
+        )
+      ).data,
     onSuccess: () => qc.invalidateQueries({ queryKey: docKeys.list(workspaceId) }),
   });
 }

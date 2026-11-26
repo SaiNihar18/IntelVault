@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, Text, UniqueConstraint, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -48,8 +48,8 @@ class DocumentChunk(Base):
         server_default=func.now(),
     )
 
-    document: Mapped["Document"] = relationship("Document", back_populates="chunks")
-    document_version: Mapped["DocumentVersion"] = relationship(
+    document: Mapped[Document] = relationship("Document", back_populates="chunks")
+    document_version: Mapped[DocumentVersion] = relationship(
         "DocumentVersion",
         back_populates="chunks",
     )

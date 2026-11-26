@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db, require_workspace_permission
 from app.core.permissions import Permission
+from app.core.rate_limit import chat_rate_limit
 from app.models.user import User
 from app.models.workspace_membership import WorkspaceMembership
 from app.schemas.chat import (
@@ -62,7 +63,12 @@ async def list_messages(
     )
 
 
-@router.post("/messages", response_model=ChatResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/messages",
+    response_model=ChatResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(chat_rate_limit)],
+)
 async def ask_chat(
     workspace_id: UUID,
     body: ChatAskRequest,

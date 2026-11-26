@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import json
 import re
-import time
 from abc import ABC, abstractmethod
-from urllib import error, request
 
 from app.core.config import settings
+from app.core.errors import LLMServiceError
+from app.core.http import UpstreamError, request_json
 
 
 def _clean_llm_response(text: str) -> str:
@@ -33,7 +32,7 @@ def _clean_llm_response(text: str) -> str:
 
 class ChatCompletionProvider(ABC):
     @abstractmethod
-    def generate_answer(
+    async def generate_answer(
         self,
         question: str,
         context_blocks: list[str],
@@ -44,7 +43,9 @@ class ChatCompletionProvider(ABC):
 
 
 class DeterministicChatProvider(ChatCompletionProvider):
-    def generate_answer(
+    """Offline provider for local development and tests (LLM_PROVIDER=deterministic)."""
+
+    async def generate_answer(
         self,
         question: str,
         context_blocks: list[str],
@@ -96,26 +97,36 @@ def _build_context_prompt(
     )
 
 
-def _parse_retry_after_seconds(exc: error.HTTPError) -> float | None:
-    retry_after = exc.headers.get("Retry-After") if exc.headers else None
-    if not retry_after:
-        return None
+async def _call_llm(
+    *,
+    service: str,
+    url: str,
+    payload: dict,
+    headers: dict[str, str],
+    timeout: float,
+    max_retries: int,
+    base_delay: float,
+) -> dict:
     try:
-        return max(0.0, float(retry_after))
-    except ValueError:
-        return None
-
-
-def _is_retryable_status(status_code: int) -> bool:
-    return status_code in {408, 429, 500, 502, 503, 504}
-
-
-def _gemini_timeout() -> float:
-    return float(settings.GEMINI_REQUEST_TIMEOUT_SECONDS)
+        body = await request_json(
+            "POST",
+            url,
+            service=service,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+            max_retries=max_retries,
+            base_delay=base_delay,
+        )
+    except UpstreamError as exc:
+        raise LLMServiceError(str(exc)) from exc
+    if not isinstance(body, dict):
+        raise LLMServiceError(f"{service}: unexpected response shape")
+    return body
 
 
 class GeminiChatProvider(ChatCompletionProvider):
-    def generate_answer(
+    async def generate_answer(
         self,
         question: str,
         context_blocks: list[str],
@@ -123,74 +134,41 @@ class GeminiChatProvider(ChatCompletionProvider):
         document_count: int = 0,
     ) -> str:
         if not settings.GEMINI_API_KEY:
-            raise RuntimeError("GEMINI_API_KEY is required for the Gemini provider")
+            raise LLMServiceError("GEMINI_API_KEY is not configured")
 
         payload = {
             "contents": [
                 {
                     "role": "user",
                     "parts": [
-                        {
-                            "text": _build_context_prompt(question, context_blocks, workspace_name, document_count),
-                        }
+                        {"text": _build_context_prompt(question, context_blocks, workspace_name, document_count)}
                     ],
                 }
             ],
             "generationConfig": {"temperature": 0.2},
         }
-        data = json.dumps(payload).encode("utf-8")
-        req = request.Request(
-            f"{settings.GEMINI_API_BASE_URL.rstrip('/')}/models/{settings.GEMINI_MODEL}:generateContent?key={settings.GEMINI_API_KEY}",
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        body = await _call_llm(
+            service="gemini-chat",
+            url=f"{settings.GEMINI_API_BASE_URL.rstrip('/')}/models/{settings.GEMINI_MODEL}:generateContent",
+            payload=payload,
+            headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+            timeout=settings.GEMINI_REQUEST_TIMEOUT_SECONDS,
+            max_retries=settings.GEMINI_MAX_RETRIES,
+            base_delay=settings.GEMINI_RETRY_BASE_DELAY_SECONDS,
         )
-        max_attempts = max(1, settings.GEMINI_MAX_RETRIES + 1)
-        fallback = DeterministicChatProvider().generate_answer
-
-        last_error: Exception | None = None
-        for attempt in range(max_attempts):
-            try:
-                with request.urlopen(req, timeout=_gemini_timeout()) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-                break
-            except error.HTTPError as exc:
-                last_error = exc
-                if not _is_retryable_status(exc.code):
-                    raise RuntimeError(f"Gemini request failed with HTTP {exc.code}") from exc
-
-                if attempt >= max_attempts - 1:
-                    return fallback(question, context_blocks)
-
-                retry_after = _parse_retry_after_seconds(exc)
-                delay_seconds = retry_after if retry_after is not None else settings.GEMINI_RETRY_BASE_DELAY_SECONDS * (2**attempt)
-                time.sleep(delay_seconds)
-                continue
-            except error.URLError as exc:
-                last_error = exc
-                if attempt >= max_attempts - 1:
-                    return fallback(question, context_blocks)
-                delay_seconds = settings.GEMINI_RETRY_BASE_DELAY_SECONDS * (2**attempt)
-                time.sleep(delay_seconds)
-                continue
-        else:
-            if last_error is not None:
-                return fallback(question, context_blocks)
-            raise RuntimeError("Gemini request failed unexpectedly")
 
         candidates = body.get("candidates") or []
         if not candidates:
-            raise RuntimeError("Gemini response missing candidates")
-
-        content_parts = candidates[0].get("content", {}).get("parts") or []
-        content = "".join(part.get("text", "") for part in content_parts if isinstance(part, dict))
+            raise LLMServiceError("gemini-chat: response has no candidates")
+        parts = candidates[0].get("content", {}).get("parts") or []
+        content = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
         if not content:
-            raise RuntimeError("Gemini response missing assistant content")
-        return _clean_llm_response(str(content))
+            raise LLMServiceError("gemini-chat: response has no text")
+        return _clean_llm_response(content)
 
 
 class GroqChatProvider(ChatCompletionProvider):
-    def generate_answer(
+    async def generate_answer(
         self,
         question: str,
         context_blocks: list[str],
@@ -198,7 +176,7 @@ class GroqChatProvider(ChatCompletionProvider):
         document_count: int = 0,
     ) -> str:
         if not settings.GROQ_API_KEY:
-            raise RuntimeError("GROQ_API_KEY is required for the Groq provider")
+            raise LLMServiceError("GROQ_API_KEY is not configured")
 
         payload = {
             "model": settings.GROQ_MODEL,
@@ -210,57 +188,22 @@ class GroqChatProvider(ChatCompletionProvider):
             ],
             "temperature": 0.2,
         }
-        data = json.dumps(payload).encode("utf-8")
-        req = request.Request(
-            f"{settings.GROQ_API_BASE_URL.rstrip('/')}/chat/completions",
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {settings.GROQ_API_KEY}",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            },
-            method="POST",
+        body = await _call_llm(
+            service="groq-chat",
+            url=f"{settings.GROQ_API_BASE_URL.rstrip('/')}/chat/completions",
+            payload=payload,
+            headers={"Authorization": f"Bearer {settings.GROQ_API_KEY}"},
+            timeout=settings.GROQ_REQUEST_TIMEOUT_SECONDS,
+            max_retries=settings.GROQ_MAX_RETRIES,
+            base_delay=settings.GROQ_RETRY_BASE_DELAY_SECONDS,
         )
-        max_attempts = max(1, settings.GROQ_MAX_RETRIES + 1)
-        fallback = DeterministicChatProvider().generate_answer
-
-        last_error: Exception | None = None
-        for attempt in range(max_attempts):
-            try:
-                with request.urlopen(req, timeout=float(settings.GROQ_REQUEST_TIMEOUT_SECONDS)) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-                break
-            except error.HTTPError as exc:
-                last_error = exc
-                if not _is_retryable_status(exc.code):
-                    raise RuntimeError(f"Groq request failed with HTTP {exc.code}") from exc
-
-                if attempt >= max_attempts - 1:
-                    return fallback(question, context_blocks)
-
-                retry_after = _parse_retry_after_seconds(exc)
-                delay_seconds = retry_after if retry_after is not None else settings.GROQ_RETRY_BASE_DELAY_SECONDS * (2**attempt)
-                time.sleep(delay_seconds)
-                continue
-            except error.URLError as exc:
-                last_error = exc
-                if attempt >= max_attempts - 1:
-                    return fallback(question, context_blocks)
-                delay_seconds = settings.GROQ_RETRY_BASE_DELAY_SECONDS * (2**attempt)
-                time.sleep(delay_seconds)
-                continue
-        else:
-            if last_error is not None:
-                return fallback(question, context_blocks)
-            raise RuntimeError("Groq request failed unexpectedly")
 
         choices = body.get("choices") or []
         if not choices:
-            raise RuntimeError("Groq response missing choices")
-
+            raise LLMServiceError("groq-chat: response has no choices")
         content = choices[0].get("message", {}).get("content")
-        if content is None:
-            raise RuntimeError("Groq response missing assistant content")
+        if not content:
+            raise LLMServiceError("groq-chat: response has no content")
         return _clean_llm_response(str(content))
 
 

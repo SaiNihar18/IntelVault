@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
@@ -30,7 +30,7 @@ async def _persist_refresh_token(
     refresh_plain: str,
 ) -> None:
     token_hash = security.hash_refresh_token(refresh_plain)
-    expires_at = datetime.now(timezone.utc) + timedelta(
+    expires_at = datetime.now(UTC) + timedelta(
         days=settings.REFRESH_TOKEN_EXPIRE_DAYS
     )
     row = RefreshToken(
@@ -68,18 +68,18 @@ async def register(session: AsyncSession, email: str, password: str) -> TokenPai
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        raise EmailAlreadyRegisteredError()
+        raise EmailAlreadyRegisteredError() from None
     return tokens
 
 
 async def login(session: AsyncSession, email: str, password: str) -> TokenPair:
     email_norm = email.lower().strip()
     user = await get_user_by_email(session, email_norm)
-    
+
     is_valid = False
     if user is not None:
         is_valid = await asyncio.to_thread(security.verify_password, password, user.hashed_password)
-        
+
     if not user or not is_valid:
         raise InvalidCredentialsError()
     if not user.is_active:
@@ -96,7 +96,7 @@ async def refresh(session: AsyncSession, refresh_token: str) -> TokenPair:
         select(RefreshToken).where(RefreshToken.token_hash == token_hash)
     )
     row = result.scalar_one_or_none()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if row is None or row.revoked_at is not None or row.expires_at <= now:
         raise InvalidRefreshTokenError()
 
@@ -117,7 +117,7 @@ async def logout(session: AsyncSession, refresh_token: str) -> None:
         select(RefreshToken).where(RefreshToken.token_hash == token_hash)
     )
     row = result.scalar_one_or_none()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if row is not None and row.revoked_at is None:
         row.revoked_at = now
     await session.commit()

@@ -4,6 +4,7 @@ import { ArrowRight, Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
 import { Brand } from "@/components/Brand";
 import { useAuth } from "@/lib/auth";
+import { getApiErrorMessage } from "@/lib/errors";
 
 export const Route = createFileRoute("/login")({
   component: LoginPage,
@@ -30,7 +31,7 @@ function LoginPage() {
       toast.success("Welcome back");
       navigate({ to: "/workspaces" });
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail ?? "Invalid credentials");
+      toast.error(getApiErrorMessage(err, "Invalid credentials"));
     } finally {
       setLoading(false);
     }

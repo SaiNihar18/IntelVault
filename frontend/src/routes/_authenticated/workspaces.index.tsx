@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Brand } from "@/components/Brand";
 import { useAuth } from "@/lib/auth";
 import { useCreateWorkspace, useDeleteWorkspace, useWorkspaces, type Workspace } from "@/hooks/api";
+import { getApiErrorMessage } from "@/lib/errors";
 
 export const Route = createFileRoute("/_authenticated/workspaces/")({
   component: WorkspacesIndexPage,
@@ -32,7 +33,7 @@ function WorkspacesIndexPage() {
         params: { workspaceId: ws.id, tab: "documents" },
       });
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail ?? "Could not create workspace");
+      toast.error(getApiErrorMessage(err, "Could not create workspace"));
     }
   }
 
@@ -43,7 +44,7 @@ function WorkspacesIndexPage() {
       toast.success(`Workspace "${wsToDelete.name}" deleted`);
       setWsToDelete(null);
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail ?? "Could not delete workspace");
+      toast.error(getApiErrorMessage(err, "Could not delete workspace"));
     }
   }
 

@@ -10,16 +10,20 @@ import {
   Info,
   Trash2,
   Download,
+  RotateCcw,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   useDocuments,
   useUploadDocument,
   useDeleteDocument,
+  useReprocessDocument,
   downloadDocument,
   type DocumentItem,
 } from "@/hooks/api";
 import { cn } from "@/lib/utils";
+import { getApiErrorMessage } from "@/lib/errors";
+import { ACCEPT_ATTRIBUTE, MAX_UPLOAD_MB, validateUpload } from "@/lib/uploads";
 import {
   Dialog,
   DialogContent,
@@ -33,6 +37,18 @@ function formatSize(b: number) {
   if (b < 1024 ** 2) return `${(b / 1024).toFixed(0)} KB`;
   return `${(b / 1024 ** 2).toFixed(1)} MB`;
 }
+const STALE_PROCESSING_MS = 10 * 60 * 1000;
+
+/** Which reprocess action (if any) a document supports. */
+function reprocessAction(doc: DocumentItem): "retry" | "reindex" | null {
+  if (doc.status === "failed") return "retry";
+  if (doc.status === "ready") return "reindex";
+  if (doc.status === "processing" && Date.now() - new Date(doc.updated_at).getTime() > STALE_PROCESSING_MS) {
+    return "retry";
+  }
+  return null;
+}
+
 function formatDate(s: string) {
   const d = new Date(s);
   return d.toLocaleString(undefined, {
@@ -48,10 +64,18 @@ export function DocumentsTab({ workspaceId }: { workspaceId: string }) {
   const { data: documents, isLoading, error, refetch } = useDocuments(workspaceId);
   const upload = useUploadDocument(workspaceId);
   const deleteMutation = useDeleteDocument(workspaceId);
+  const reprocess = useReprocessDocument(workspaceId);
   const fileInput = useRef<HTMLInputElement>(null);
   const [drag, setDrag] = useState(false);
   const [query, setQuery] = useState("");
-  const [selectedDocument, setSelectedDocument] = useState<DocumentItem | null>(null);
+  // Track the id and read the document from the polled list, so the dialog
+  // reflects live status changes (for example processing to ready).
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedDocument = useMemo(
+    () => (documents ?? []).find((d) => d.id === selectedId) ?? null,
+    [documents, selectedId],
+  );
+  const setSelectedDocument = (doc: DocumentItem | null) => setSelectedId(doc?.id ?? null);
 
   const filtered = useMemo(
     () =>
@@ -64,12 +88,29 @@ export function DocumentsTab({ workspaceId }: { workspaceId: string }) {
   async function handleFiles(files: FileList | null) {
     if (!files?.length) return;
     for (const file of Array.from(files)) {
+      const problem = validateUpload(file);
+      if (problem) {
+        toast.error(problem);
+        continue;
+      }
       try {
         await upload.mutateAsync(file);
         toast.success(`Uploaded ${file.name}`);
-      } catch (err: any) {
-        toast.error(err?.response?.data?.detail ?? `Failed: ${file.name}`);
+      } catch (err) {
+        toast.error(getApiErrorMessage(err, `Failed to upload ${file.name}`));
       }
+    }
+    if (fileInput.current) fileInput.current.value = "";
+  }
+
+  async function handleReprocess(doc: DocumentItem) {
+    try {
+      await reprocess.mutateAsync(doc.id);
+      toast.success(
+        doc.status === "ready" ? `Re-indexing ${doc.filename}` : `Retrying ${doc.filename}`,
+      );
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Could not reprocess document"));
     }
   }
 
@@ -116,13 +157,13 @@ export function DocumentsTab({ workspaceId }: { workspaceId: string }) {
           Drag &amp; drop documents here or click to browse.
         </p>
         <p className="text-xs text-muted-foreground mt-1">
-          Supports PDF, TXT, Images, Markdown, Code (Max 50MB)
+          Supports PDF, TXT, Images, Markdown, Code (Max {MAX_UPLOAD_MB} MB)
         </p>
         <input
           ref={fileInput}
           type="file"
           multiple
-            accept=".pdf,.txt,.md,.csv,.json,.py,.log,.png,.jpg,.jpeg,.webp"
+          accept={ACCEPT_ATTRIBUTE}
           className="hidden"
           onChange={(e) => handleFiles(e.target.files)}
         />
@@ -210,8 +251,22 @@ export function DocumentsTab({ workspaceId }: { workspaceId: string }) {
                   <td className="px-5 py-3.5 font-mono text-muted-foreground">
                     {formatDate(document.created_at)}
                   </td>
-                  <td className="px-5 py-3.5 text-right text-xs text-brand">
-                    Open details
+                  <td className="px-5 py-3.5 text-right text-xs">
+                    {document.status === "failed" ? (
+                      <button
+                        type="button"
+                        disabled={reprocess.isPending}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleReprocess(document);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-destructive/30 px-2 py-1 text-destructive hover:bg-destructive/10 disabled:opacity-50 transition-base"
+                      >
+                        <RotateCcw size={12} /> Retry
+                      </button>
+                    ) : (
+                      <span className="text-brand">Open details</span>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -237,15 +292,15 @@ export function DocumentsTab({ workspaceId }: { workspaceId: string }) {
               <DetailRow label="Checksum" value={<code className="break-all font-mono text-xs text-muted-foreground">{selectedDocument.checksum_sha256}</code>} />
               <DetailRow label="Uploaded" value={formatDate(selectedDocument.created_at)} />
               <DetailRow label="Updated" value={formatDate(selectedDocument.updated_at)} />
-              {selectedDocument.status === "failed" && (selectedDocument as any).error_message && (
+              {selectedDocument.status === "failed" && selectedDocument.error_message && (
                 <div className="border-t border-destructive/20 pt-4 space-y-1.5">
                   <span className="text-xs font-semibold uppercase tracking-wider text-destructive flex items-center gap-1.5">
                     <AlertCircle size={12} />
-                    Processing Error Details
+                    Processing failed
                   </span>
-                  <pre className="bg-destructive/5 text-destructive border border-destructive/10 rounded-md p-3 text-xs font-mono max-h-48 overflow-y-auto whitespace-pre-wrap break-all">
-                    {(selectedDocument as any).error_message}
-                  </pre>
+                  <p className="bg-destructive/5 text-destructive border border-destructive/10 rounded-md p-3 text-xs">
+                    {selectedDocument.error_message}
+                  </p>
                 </div>
               )}
               <div className="flex items-center justify-between border-t border-border pt-4 mt-6">
@@ -258,8 +313,8 @@ export function DocumentsTab({ workspaceId }: { workspaceId: string }) {
                         await deleteMutation.mutateAsync(selectedDocument.id);
                         toast.success("Document deleted successfully");
                         setSelectedDocument(null);
-                      } catch (err: any) {
-                        toast.error(err?.message || "Failed to delete document");
+                      } catch (err) {
+                        toast.error(getApiErrorMessage(err, "Failed to delete document"));
                       }
                     }
                   }}
@@ -268,6 +323,22 @@ export function DocumentsTab({ workspaceId }: { workspaceId: string }) {
                   <Trash2 size={14} /> Delete
                 </button>
                 <div className="flex items-center gap-2">
+                  {reprocessAction(selectedDocument) && (
+                    <button
+                      type="button"
+                      disabled={reprocess.isPending}
+                      onClick={() => handleReprocess(selectedDocument)}
+                      title={
+                        reprocessAction(selectedDocument) === "reindex"
+                          ? "Re-extract and re-embed this document as a new version"
+                          : "Process this document again"
+                      }
+                      className="inline-flex items-center gap-2 rounded-md border border-border px-3 py-2 text-xs font-semibold uppercase tracking-wide text-foreground hover:border-brand/60 disabled:opacity-50 transition-base cursor-pointer"
+                    >
+                      <RotateCcw size={14} />
+                      {reprocessAction(selectedDocument) === "reindex" ? "Re-index" : "Retry"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={async () => {
@@ -275,8 +346,8 @@ export function DocumentsTab({ workspaceId }: { workspaceId: string }) {
                         toast.info("Starting download...");
                         await downloadDocument(workspaceId, selectedDocument);
                         toast.success("Download started");
-                      } catch (err: any) {
-                        toast.error(err?.message || "Failed to download document");
+                      } catch (err) {
+                        toast.error(getApiErrorMessage(err, "Failed to download document"));
                       }
                     }}
                     className="inline-flex items-center gap-2 rounded-md bg-brand text-brand-foreground px-3 py-2 text-xs font-semibold uppercase tracking-wide hover:opacity-90 transition-base cursor-pointer"

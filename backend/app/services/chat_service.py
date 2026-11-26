@@ -1,18 +1,19 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.errors import IntelVaultError
 from app.models.chat_message import ChatMessage
 from app.models.chat_session import ChatSession
+from app.models.document import Document
 from app.models.user import User
 from app.models.workspace import Workspace
-from app.models.document import Document
 from app.services import audit_service
 from app.services.llm_service import get_chat_completion_provider
 from app.services.retrieval_service import RetrievedChunk, retrieve_relevant_chunks
@@ -130,7 +131,7 @@ async def ask_question(
     # Greeting detection to skip retrieval entirely
     clean_q = question.lower().strip().rstrip("?.!")
     is_greeting = clean_q in {
-        "hi", "hello", "hey", "hey there", "yo", "greetings", 
+        "hi", "hello", "hey", "hey there", "yo", "greetings",
         "good morning", "good afternoon", "good evening"
     }
 
@@ -151,8 +152,8 @@ async def ask_question(
             for source in sources
         ]
 
-    answer = get_chat_completion_provider().generate_answer(
-        question, 
+    answer = await get_chat_completion_provider().generate_answer(
+        question,
         context_blocks,
         workspace_name=workspace_name,
         document_count=document_count
@@ -161,9 +162,8 @@ async def ask_question(
     # Post-process response to clear citations if answered out-of-context or is greeting
     if "[no_context_used]" in answer.lower():
         sources = []
-        import re
         answer = re.sub(r"\[NO_CONTEXT_USED\]", "", answer, flags=re.IGNORECASE).strip()
-    
+
     if "not available within the current workspace documents" in answer.lower():
         sources = []
 

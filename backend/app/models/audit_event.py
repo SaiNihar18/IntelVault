@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, ForeignKey, JSON, String, func
+from sqlalchemy import JSON, DateTime, ForeignKey, String, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -58,10 +58,10 @@ class AuditEvent(Base):
         index=True,
     )
 
-    workspace: Mapped["Workspace"] = relationship("Workspace")
-    actor_user: Mapped["User | None"] = relationship("User")
-    document: Mapped["Document | None"] = relationship("Document")
-    chat_session: Mapped["ChatSession | None"] = relationship("ChatSession")
+    workspace: Mapped[Workspace] = relationship("Workspace")
+    actor_user: Mapped[User | None] = relationship("User")
+    document: Mapped[Document | None] = relationship("Document")
+    chat_session: Mapped[ChatSession | None] = relationship("ChatSession")
 
     @property
     def actor_email(self) -> str | None:

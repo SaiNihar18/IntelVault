@@ -57,19 +57,19 @@ class Document(Base):
         onupdate=func.now(),
     )
 
-    workspace: Mapped["Workspace"] = relationship("Workspace", back_populates="documents")
-    uploaded_by_user: Mapped["User"] = relationship("User")
-    versions: Mapped[list["DocumentVersion"]] = relationship(
+    workspace: Mapped[Workspace] = relationship("Workspace", back_populates="documents")
+    uploaded_by_user: Mapped[User] = relationship("User")
+    versions: Mapped[list[DocumentVersion]] = relationship(
         "DocumentVersion",
         back_populates="document",
         cascade="all, delete-orphan",
     )
-    chunks: Mapped[list["DocumentChunk"]] = relationship(
+    chunks: Mapped[list[DocumentChunk]] = relationship(
         "DocumentChunk",
         back_populates="document",
         cascade="all, delete-orphan",
     )
-    share_links: Mapped[list["DocumentShareLink"]] = relationship(
+    share_links: Mapped[list[DocumentShareLink]] = relationship(
         "DocumentShareLink",
         back_populates="document",
         cascade="all, delete-orphan",

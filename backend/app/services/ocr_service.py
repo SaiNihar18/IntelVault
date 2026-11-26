@@ -7,8 +7,8 @@ import urllib.error
 import urllib.request
 from io import BytesIO
 
-from PIL import Image
 import pytesseract
+from PIL import Image
 
 from app.core.config import settings
 
@@ -31,7 +31,7 @@ def _gemini_vision_ocr(image_bytes: bytes, mime_type: str = "image/png") -> str 
 
     try:
         b64_data = base64.b64encode(image_bytes).decode("utf-8")
-        url = f"{settings.GEMINI_API_BASE_URL.rstrip('/')}/models/{settings.GEMINI_MODEL}:generateContent?key={settings.GEMINI_API_KEY}"
+        url = f"{settings.GEMINI_API_BASE_URL.rstrip('/')}/models/{settings.GEMINI_MODEL}:generateContent"
         payload = {
             "contents": [
                 {
@@ -60,7 +60,7 @@ def _gemini_vision_ocr(image_bytes: bytes, mime_type: str = "image/png") -> str 
         req = urllib.request.Request(
             url,
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "x-goog-api-key": settings.GEMINI_API_KEY},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=45) as resp:
@@ -88,7 +88,7 @@ def run_ocr_on_image_bytes(image_bytes: bytes, filename: str = "Image") -> str:
         image_info = f"{filename} ({fmt}, {image.width}x{image.height})"
         mime_type = Image.MIME.get(fmt.upper(), "image/png")
     except Exception as e:
-        logger.warning("ocr_image_open_failed", extra={"filename": filename, "error": str(e)})
+        logger.warning("ocr_image_open_failed", extra={"file_name": filename, "error": str(e)})
         return f"[{filename}: Image parsing failed]"
 
     # 1. Primary High-Accuracy Vision Extraction (Gemini Multimodal)
@@ -97,7 +97,7 @@ def run_ocr_on_image_bytes(image_bytes: bytes, filename: str = "Image") -> str:
         if vision_result:
             clean_vision = vision_result.replace("\x00", "").strip()
             if clean_vision:
-                logger.info("gemini_vision_ocr_success", extra={"filename": filename, "length": len(clean_vision)})
+                logger.info("gemini_vision_ocr_success", extra={"file_name": filename, "length": len(clean_vision)})
                 return clean_vision
 
     # 2. Secondary Local OCR Extraction (Tesseract)
@@ -114,13 +114,13 @@ def run_ocr_on_image_bytes(image_bytes: bytes, filename: str = "Image") -> str:
         except Exception as exc:
             logger.warning(
                 "tesseract_ocr_execution_failed",
-                extra={"filename": filename, "error": str(exc)},
+                extra={"file_name": filename, "error": str(exc)},
             )
 
     # 3. Fallback Metadata Summary
     logger.warning(
         "image_ocr_unavailable",
-        extra={"filename": filename, "note": "Vision and Tesseract unavailable; using fallback summary."},
+        extra={"file_name": filename, "note": "Vision and Tesseract unavailable; using fallback summary."},
     )
     return f"[Image Document: {image_info}]"
 

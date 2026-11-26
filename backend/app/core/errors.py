@@ -4,9 +4,15 @@
 class IntelVaultError(Exception):
     """Base error with HTTP status for API responses."""
 
-    def __init__(self, message: str, status_code: int = 400) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.message = message
         self.status_code = status_code
+        self.headers = headers
         super().__init__(message)
 
 
@@ -66,3 +72,38 @@ class ShareLinkInvalidError(ShareLinkError):
 class SharedDocumentFileNotFoundError(IntelVaultError):
     def __init__(self) -> None:
         super().__init__("Shared document file is unavailable", status_code=404)
+
+
+class RateLimitExceededError(IntelVaultError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__(
+            "Too many requests. Please slow down and try again shortly.",
+            status_code=429,
+            headers={"Retry-After": str(retry_after_seconds)},
+        )
+
+
+class ExternalServiceError(IntelVaultError):
+    """An upstream AI/storage provider failed after retries.
+
+    ``service`` is kept for logging; the client only sees a generic message so
+    provider details (URLs, keys, response bodies) never leak.
+    """
+
+    def __init__(self, service: str, detail: str, *, status_code: int = 503) -> None:
+        self.service = service
+        self.detail = detail
+        super().__init__(
+            f"The {service} service is temporarily unavailable. Please try again.",
+            status_code=status_code,
+        )
+
+
+class EmbeddingServiceError(ExternalServiceError):
+    def __init__(self, detail: str) -> None:
+        super().__init__("embedding", detail)
+
+
+class LLMServiceError(ExternalServiceError):
+    def __init__(self, detail: str) -> None:
+        super().__init__("AI answer", detail)

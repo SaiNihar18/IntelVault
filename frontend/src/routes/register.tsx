@@ -4,6 +4,7 @@ import { ArrowRight } from "lucide-react";
 import { toast } from "sonner";
 import { Brand } from "@/components/Brand";
 import { useAuth } from "@/lib/auth";
+import { getApiErrorMessage } from "@/lib/errors";
 
 export const Route = createFileRoute("/register")({
   component: RegisterPage,
@@ -25,7 +26,7 @@ function RegisterPage() {
       toast.success("Account created");
       navigate({ to: "/workspaces" });
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail ?? "Registration failed");
+      toast.error(getApiErrorMessage(err, "Registration failed"));
     } finally {
       setLoading(false);
     }

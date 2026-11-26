@@ -49,9 +49,9 @@ class ChatSession(Base):
         onupdate=func.now(),
     )
 
-    workspace: Mapped["Workspace"] = relationship("Workspace")
-    created_by_user: Mapped["User"] = relationship("User")
-    messages: Mapped[list["ChatMessage"]] = relationship(
+    workspace: Mapped[Workspace] = relationship("Workspace")
+    created_by_user: Mapped[User] = relationship("User")
+    messages: Mapped[list[ChatMessage]] = relationship(
         "ChatMessage",
         back_populates="chat_session",
         cascade="all, delete-orphan",

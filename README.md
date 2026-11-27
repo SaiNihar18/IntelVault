@@ -45,6 +45,7 @@ It's built as two independently deployable pieces: a FastAPI backend that owns a
 | OCR fallback | Pages with little or no extractable text run through Gemini Vision first, then Tesseract, so scanned pages and screenshots still get indexed. |
 | RAG chat | Answers come from retrieved passages, with numbered inline citations (`[1]`, `[2]`) linked to the source file and section. Greetings and general questions are answered without citations. |
 | Answerability | Two stages: questions with no similar passage at all get no context, so the model cannot improvise from unrelated text; borderline ones are judged by the model, which must decline rather than guess. |
+| Quality monitoring | Every question records latency per stage, best similarity, whether it was declined or gated, model names and errors, plus 👍/👎 feedback. Owners get an **AI Quality** tab with trends and drift indicators, built from aggregates only (no chat text). |
 | Conversation memory | Recent turns are sent to the model, and follow-ups such as "what about its payload?" are rewritten into standalone questions before retrieval. |
 | Hybrid retrieval | pgvector similarity search (HNSW index) and Postgres full-text search, merged with Reciprocal Rank Fusion, then an optional Cohere rerank of the top candidates. |
 | Structure-aware chunking | Documents are split on headings, paragraphs, tables and sentences, and every chunk carries its section path (e.g. `Handbook > Leave > Sick leave`), shown on chat citations. |
@@ -184,6 +185,7 @@ Every workspace member has exactly one role, and every API route checks a specif
 | Create share links | ✓ | ✓ | | |
 | Invite / change member roles | ✓ | | | |
 | View audit log | ✓ | | | |
+| View AI quality metrics | ✓ | | | |
 | Delete workspace | ✓ | | | |
 
 ## API surface
@@ -214,6 +216,8 @@ All routes are mounted under `/api/v1`. Full interactive docs are available at `
 | POST | `/workspaces/{id}/documents/{docId}/shares` | Create an expiring share link |
 | GET | `/shares/{token}` | Resolve a share link, no auth required |
 | GET | `/workspaces/{id}/audit` | Workspace audit log |
+| GET | `/workspaces/{id}/quality?days=30` | Usage, latency, answer behaviour, feedback and drift (owners) |
+| POST | `/workspaces/{id}/chat/messages/{messageId}/feedback` | Rate one of your answers: 1, -1, or 0 to clear |
 | GET | `/health` | Liveness probe |
 | GET | `/health/ready` | Readiness probe, checks the database |
 
@@ -381,6 +385,25 @@ app on every question. The HNSW index did **not** help at this scale on the free
 vectors (its worst case) its recall was low and, with little memory available, it was slower than an exact
 scan. Exact search is fast enough for workspaces of this size; validating HNSW on real embeddings at larger
 scale is the open item.
+
+## Monitoring and drift
+
+Each question writes one `chat_metrics` row: per-stage latency (follow-up rewrite, retrieval, generation),
+the best cosine similarity between the question and the retrieved passages, whether passages were gated
+out, whether the answer was declined, citation counts, model names, errors, and the user's 👍/👎.
+No question or answer text is stored there, so owners can monitor quality without reading members'
+private chats.
+
+The **AI Quality** tab compares the last 7 days with the rest of the selected window:
+
+| Indicator | Measure | Bands |
+|---|---|---|
+| Question drift | Population Stability Index (and KS statistic) of best-match similarity | PSI < 0.1 stable, 0.1–0.25 moderate, > 0.25 significant |
+| Decline-rate shift | Change in the share of "not in the documents" answers | < 10 points stable, 10–20 moderate, > 20 significant |
+| Content drift | Cosine similarity between the average embedding of recent and older chunks | ≥ 0.95 stable, 0.85–0.95 moderate, < 0.85 significant |
+
+Each indicator needs at least 20 samples in both windows before it reports a level. The content-drift
+bands are heuristics; PSI's are the conventional ones from model monitoring.
 
 ## Configuration reference
 

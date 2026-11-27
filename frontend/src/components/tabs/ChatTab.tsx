@@ -13,6 +13,8 @@ import {
   Loader2,
   Trash2,
   Pencil,
+  ThumbsUp,
+  ThumbsDown,
 } from "lucide-react";
 import {
   useChatMessages,
@@ -22,6 +24,7 @@ import {
   useUploadDocument,
   useDeleteChatSession,
   useRenameChatSession,
+  useRateAnswer,
   type ChatMessage,
   type ChatSession,
 } from "@/hooks/api";
@@ -64,6 +67,7 @@ export function ChatTab({ workspaceId }: { workspaceId: string }) {
   const [editTitleInput, setEditTitleInput] = useState("");
   const deleteSession = useDeleteChatSession(workspaceId);
   const renameSession = useRenameChatSession(workspaceId);
+  const rateAnswer = useRateAnswer(workspaceId, activeSession);
 
   useEffect(() => {
     setHasSelectedInitial(false);
@@ -292,7 +296,18 @@ export function ChatTab({ workspaceId }: { workspaceId: string }) {
               <p>Ask IntelVault AI about your workspace documents.</p>
             </div>
           )}
-          {messages?.map((m) => <MessageBubble key={m.id} m={m} />)}
+          {messages?.map((m) => (
+            <MessageBubble
+              key={m.id}
+              m={m}
+              onRate={(rating) =>
+                rateAnswer.mutate(
+                  { messageId: m.id, rating },
+                  { onError: (err) => toast.error(getApiErrorMessage(err, "Could not save your rating")) },
+                )
+              }
+            />
+          ))}
           {pendingQuestion && (
             <div className="flex flex-col items-end animate-fade-up">
               <div className="bg-background border border-border rounded-xl px-4 py-3 max-w-[80%] text-sm opacity-70">
@@ -507,7 +522,7 @@ function highlightSource(messageId: string, ref: number) {
   window.setTimeout(() => chip.classList.remove("ring-2", "ring-brand"), 1200);
 }
 
-function MessageBubble({ m }: { m: ChatMessage }) {
+function MessageBubble({ m, onRate }: { m: ChatMessage; onRate: (rating: -1 | 0 | 1) => void }) {
   if (m.role === "user") {
     return (
       <div className="flex flex-col items-end animate-fade-up">
@@ -632,6 +647,33 @@ function MessageBubble({ m }: { m: ChatMessage }) {
                 <LinkIcon size={11} className="opacity-70" />
               </button>
             ))}
+          </div>
+        )}
+        {m.feedback_enabled && (
+          <div className="flex items-center gap-1 pt-1" role="group" aria-label="Rate this answer">
+            <span className="mr-1 text-xs text-muted-foreground">Helpful?</span>
+            {([1, -1] as const).map((rating) => {
+              const active = m.feedback === rating;
+              const Icon = rating === 1 ? ThumbsUp : ThumbsDown;
+              return (
+                <button
+                  key={rating}
+                  type="button"
+                  aria-pressed={active}
+                  aria-label={rating === 1 ? "Helpful" : "Not helpful"}
+                  title={active ? "Clear rating" : rating === 1 ? "Helpful" : "Not helpful"}
+                  onClick={() => onRate(active ? 0 : rating)}
+                  className={cn(
+                    "rounded p-1.5 transition-base",
+                    active
+                      ? "bg-brand/15 text-brand"
+                      : "text-muted-foreground hover:bg-muted/40 hover:text-foreground",
+                  )}
+                >
+                  <Icon size={13} />
+                </button>
+              );
+            })}
           </div>
         )}
       </div>

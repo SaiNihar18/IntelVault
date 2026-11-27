@@ -5,6 +5,7 @@ import { ChatTab } from "@/components/tabs/ChatTab";
 import { MembersTab } from "@/components/tabs/MembersTab";
 import { SharesTab } from "@/components/tabs/SharesTab";
 import { AuditTab } from "@/components/tabs/AuditTab";
+import { QualityTab } from "@/components/tabs/QualityTab";
 
 const TABS = {
   documents: DocumentsTab,
@@ -12,6 +13,7 @@ const TABS = {
   members: MembersTab,
   shares: SharesTab,
   audit: AuditTab,
+  quality: QualityTab,
 } as const;
 
 type TabKey = keyof typeof TABS;

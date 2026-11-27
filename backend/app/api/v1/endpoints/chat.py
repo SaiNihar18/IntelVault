@@ -19,6 +19,7 @@ from app.schemas.chat import (
     ChatSessionPublic,
     ChatSessionUpdate,
 )
+from app.schemas.quality import FeedbackRequest, FeedbackResponse
 from app.services import chat_service
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/chat", tags=["chat"])
@@ -59,7 +60,12 @@ async def list_messages(
     )
     return ChatMessageListResponse(
         chat_session_id=chat_session_id,
-        messages=[ChatMessagePublic.model_validate(item) for item in messages],
+        messages=[
+            ChatMessagePublic.model_validate(message).model_copy(
+                update={"feedback": feedback, "feedback_enabled": enabled}
+            )
+            for message, feedback, enabled in messages
+        ],
     )
 
 
@@ -143,3 +149,23 @@ async def delete_session(
         user_id=current_user.id,
     )
 
+
+
+@router.post("/messages/{message_id}/feedback", response_model=FeedbackResponse)
+async def rate_answer(
+    workspace_id: UUID,
+    message_id: UUID,
+    body: FeedbackRequest,
+    _: WorkspaceMembership = Depends(require_workspace_permission(Permission.document_ask)),
+    session: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> FeedbackResponse:
+    """Mark one of your own answers as helpful (1) or not (-1); 0 clears the rating."""
+    feedback = await chat_service.set_feedback(
+        session,
+        workspace_id=workspace_id,
+        message_id=message_id,
+        user_id=current_user.id,
+        rating=body.rating,
+    )
+    return FeedbackResponse(message_id=str(message_id), feedback=feedback)

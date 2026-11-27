@@ -18,6 +18,7 @@ class Permission(str, Enum):
     document_share = "document:share"
     document_manage = "document:manage"
     audit_view = "audit:view"
+    quality_view = "quality:view"
 
 
 ROLE_PERMISSIONS: dict[str, set[Permission]] = {
@@ -33,6 +34,7 @@ ROLE_PERMISSIONS: dict[str, set[Permission]] = {
         Permission.document_share,
         Permission.document_manage,
         Permission.audit_view,
+        Permission.quality_view,
     },
     WorkspaceRole.analyst.value: {
         Permission.workspace_view,

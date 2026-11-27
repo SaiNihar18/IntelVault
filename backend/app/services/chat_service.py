@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import time
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -8,19 +10,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.errors import IntelVaultError
+from app.db.session import async_session_maker
 from app.models.chat_message import ChatMessage
+from app.models.chat_metric import ChatMetric
 from app.models.chat_session import ChatSession
 from app.models.document import Document
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.services import audit_service
-from app.services.llm_service import ChatTurn, get_chat_completion_provider
+from app.services.embedding_service import get_embedding_provider
+from app.services.llm_service import NOT_IN_DOCUMENTS, ChatTurn, get_chat_completion_provider
 from app.services.retrieval_service import RetrievedChunk, retrieve_relevant_chunks
 
 # A question and its answer are saved in one transaction, so they share the same
 # created_at (Postgres now() is the transaction start). Break the tie so the
 # answer always sorts after its question.
 _ANSWER_AFTER_QUESTION = case((ChatMessage.role == "assistant", 1), else_=0)
+
+
+logger = logging.getLogger(__name__)
 
 
 class ChatSessionNotFoundError(IntelVaultError):
@@ -115,6 +123,29 @@ def _best_similarity(chunks: list[RetrievedChunk]) -> float | None:
     return max(scores) if scores else None
 
 
+def _ms(start: float) -> float:
+    return round((time.perf_counter() - start) * 1000, 1)
+
+
+async def _record_failure(workspace_id: UUID, user_id: UUID, exc: Exception, total_ms: float) -> None:
+    """Record a failed question in its own transaction (the request's one was rolled back)."""
+    try:
+        async with async_session_maker() as metrics_session:
+            metrics_session.add(
+                ChatMetric(
+                    workspace_id=workspace_id,
+                    user_id=user_id,
+                    status="error",
+                    error_type=type(exc).__name__,
+                    total_ms=total_ms,
+                )
+            )
+            await metrics_session.commit()
+    except Exception:
+        # Monitoring must never turn one failure into two.
+        logger.exception("chat_metric_failure_record_failed")
+
+
 async def ask_question(
     session: AsyncSession,
     *,
@@ -124,6 +155,40 @@ async def ask_question(
     chat_session_id: UUID | None = None,
     debug_retrieval: bool = False,
     document_ids: list[UUID] | None = None,
+) -> ChatTurnResult:
+    started = time.perf_counter()
+    # Read before anything can fail: a rollback expires loaded objects, and
+    # re-loading user.id afterwards would need I/O that async SQLAlchemy forbids.
+    user_id = user.id
+    try:
+        return await _answer_question(
+            session,
+            workspace_id=workspace_id,
+            user=user,
+            question=question,
+            chat_session_id=chat_session_id,
+            debug_retrieval=debug_retrieval,
+            document_ids=document_ids,
+            started=started,
+        )
+    except ChatSessionNotFoundError:
+        raise
+    except Exception as exc:
+        await session.rollback()
+        await _record_failure(workspace_id, user_id, exc, _ms(started))
+        raise
+
+
+async def _answer_question(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    user: User,
+    question: str,
+    chat_session_id: UUID | None,
+    debug_retrieval: bool,
+    document_ids: list[UUID] | None,
+    started: float,
 ) -> ChatTurnResult:
     if chat_session_id is None:
         chat_session = await _create_chat_session(session, workspace_id=workspace_id, user=user, title=question)
@@ -170,11 +235,16 @@ async def ask_question(
     retrieved: list[RetrievedChunk] = []
     best_similarity: float | None = None
     gated = False
+    condense_ms: float | None = None
+    retrieval_ms: float | None = None
     if not is_greeting:
         # "What about the Mini?" retrieves nothing useful on its own; rewrite it
         # with the conversation into a standalone question first.
         if history:
+            step = time.perf_counter()
             retrieval_question = await provider.condense_question(history, question)
+            condense_ms = _ms(step)
+        step = time.perf_counter()
         retrieved = await retrieve_relevant_chunks(
             session,
             workspace_id=workspace_id,
@@ -182,6 +252,7 @@ async def ask_question(
             top_k=settings.RETRIEVAL_TOP_K,
             document_ids=document_ids,
         )
+        retrieval_ms = _ms(step)
         best_similarity = _best_similarity(retrieved)
         # Stage 1 of answerability: if nothing is even loosely similar, send no
         # passages, so the model cannot stitch an answer together from unrelated
@@ -193,6 +264,7 @@ async def ask_question(
         )
 
     passages_for_model = [] if gated else retrieved
+    step = time.perf_counter()
     generated = await provider.generate_answer(
         question,
         [_passage(c) for c in passages_for_model],
@@ -200,6 +272,8 @@ async def ask_question(
         document_count=document_count,
         history=history,
     )
+
+    generation_ms = _ms(step)
 
     cited: list[CitedSource] = []
     if generated.used_context and passages_for_model:
@@ -251,6 +325,30 @@ async def ask_question(
         ],
     )
     session.add(assistant_message)
+    await session.flush()
+    session.add(
+        ChatMetric(
+            workspace_id=workspace_id,
+            chat_session_id=chat_session.id,
+            assistant_message_id=assistant_message.id,
+            user_id=user.id,
+            status="ok",
+            total_ms=_ms(started),
+            condense_ms=condense_ms,
+            retrieval_ms=retrieval_ms,
+            generation_ms=generation_ms,
+            best_similarity=best_similarity,
+            retrieved_count=len(retrieved),
+            cited_count=len(cited),
+            gated=gated,
+            used_context=generated.used_context,
+            declined=NOT_IN_DOCUMENTS.lower() in answer.lower(),
+            follow_up_rewritten=retrieval_question != question,
+            reranked=bool(settings.COHERE_API_KEY) and not is_greeting,
+            llm_model=provider.model_name,
+            embedding_model=None if is_greeting else get_embedding_provider().model_name,
+        )
+    )
     await audit_service.log_event(
         session,
         workspace_id=workspace_id,
@@ -306,7 +404,8 @@ async def list_chat_messages(
     chat_session_id: UUID,
     user_id: UUID,
     limit: int = 100,
-) -> list[ChatMessage]:
+) -> list[tuple[ChatMessage, int | None, bool]]:
+    """Messages oldest first, each with (feedback, feedback_enabled)."""
     chat_session = await _get_chat_session(
         session,
         workspace_id=workspace_id,
@@ -315,12 +414,47 @@ async def list_chat_messages(
     )
     safe_limit = max(1, min(limit, 500))
     result = await session.execute(
-        select(ChatMessage)
+        select(ChatMessage, ChatMetric.feedback, ChatMetric.id.is_not(None))
+        .outerjoin(ChatMetric, ChatMetric.assistant_message_id == ChatMessage.id)
         .where(ChatMessage.chat_session_id == chat_session.id)
         .order_by(ChatMessage.created_at.asc(), _ANSWER_AFTER_QUESTION.asc())
         .limit(safe_limit)
     )
-    return list(result.scalars().all())
+    return [(message, feedback, bool(enabled)) for message, feedback, enabled in result.all()]
+
+
+class FeedbackNotAvailableError(IntelVaultError):
+    def __init__(self) -> None:
+        super().__init__("Feedback is not available for this message", status_code=404)
+
+
+async def set_feedback(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    message_id: UUID,
+    user_id: UUID,
+    rating: int,
+) -> int | None:
+    """Record 1 (helpful), -1 (not helpful) or 0 (clear) on one of the user's own answers."""
+    row = (
+        await session.execute(
+            select(ChatMetric)
+            .join(ChatMessage, ChatMetric.assistant_message_id == ChatMessage.id)
+            .join(ChatSession, ChatMessage.chat_session_id == ChatSession.id)
+            .where(
+                ChatMessage.id == message_id,
+                ChatSession.workspace_id == workspace_id,
+                ChatSession.created_by_user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise FeedbackNotAvailableError()
+    row.feedback = rating or None
+    row.feedback_at = func.now() if rating else None
+    await session.commit()
+    return row.feedback
 
 
 async def delete_chat_session(

@@ -127,6 +127,7 @@ class CachingChatProvider:
         self.stats = stats
         self.throttle = throttle
         self.model = model
+        self.model_name = model
         # The context actually sent to the LLM, so the judge grades against the same evidence.
         self.last_context: list[str] = []
 

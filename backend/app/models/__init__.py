@@ -7,6 +7,7 @@ Import all model modules so Alembic and Base.metadata see every table.
 from app.db.base import Base
 from app.models.audit_event import AuditEvent
 from app.models.chat_message import ChatMessage
+from app.models.chat_metric import ChatMetric
 from app.models.chat_session import ChatSession
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
@@ -26,6 +27,7 @@ __all__ = (
     "AuditEvent",
     "ChatSession",
     "ChatMessage",
+    "ChatMetric",
     "Document",
     "DocumentShareLink",
     "DocumentVersion",

@@ -39,6 +39,7 @@ RLS_TABLES = (
     "chat_messages",
     "document_share_links",
     "audit_events",
+    "chat_metrics",
     "users",
     "refresh_tokens",
     "alembic_version",

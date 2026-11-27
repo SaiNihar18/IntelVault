@@ -15,6 +15,7 @@ import {
   Trash2,
   AlertTriangle,
   Menu,
+  Gauge,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Brand } from "./Brand";
@@ -37,6 +38,7 @@ const NAV = [
   { to: "members", label: "Members", icon: Users },
   { to: "shares", label: "Shares", icon: Share2 },
   { to: "audit", label: "Audit Log", icon: History },
+  { to: "quality", label: "AI Quality", icon: Gauge },
 ] as const;
 
 export function AppLayout({

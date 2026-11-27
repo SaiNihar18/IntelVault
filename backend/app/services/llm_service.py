@@ -131,6 +131,10 @@ def parse_answer(raw: str, passage_count: int) -> GeneratedAnswer:
 
 
 class ChatCompletionProvider(ABC):
+    @property
+    def model_name(self) -> str:
+        return type(self).__name__
+
     @abstractmethod
     async def generate_answer(
         self,
@@ -149,6 +153,10 @@ class ChatCompletionProvider(ABC):
 
 class DeterministicChatProvider(ChatCompletionProvider):
     """Offline provider for local development and tests (LLM_PROVIDER=deterministic)."""
+
+    @property
+    def model_name(self) -> str:
+        return "deterministic"
 
     async def generate_answer(
         self,
@@ -197,6 +205,10 @@ async def _call_llm(
 
 
 class GeminiChatProvider(ChatCompletionProvider):
+    @property
+    def model_name(self) -> str:
+        return settings.GEMINI_MODEL
+
     async def generate_answer(
         self,
         question: str,
@@ -237,6 +249,10 @@ class GeminiChatProvider(ChatCompletionProvider):
 
 
 class GroqChatProvider(ChatCompletionProvider):
+    @property
+    def model_name(self) -> str:
+        return settings.GROQ_MODEL
+
     def _url(self) -> str:
         return f"{settings.GROQ_API_BASE_URL.rstrip('/')}/chat/completions"
 

@@ -101,6 +101,10 @@ export interface ChatMessage {
   content: string;
   sources: ChatSource[] | null;
   created_at: string;
+  /** Assistant messages: the user's rating (1 helpful, -1 not), if any. */
+  feedback?: number | null;
+  /** False for answers from before quality monitoring, which cannot be rated. */
+  feedback_enabled?: boolean;
 }
 
 export interface ChatRequest {
@@ -409,6 +413,8 @@ export function useSendChatMessage(workspaceId: string) {
               content: data.answer,
               created_at: new Date().toISOString(),
               sources: data.sources || [],
+              feedback: null,
+              feedback_enabled: true,
             },
           ];
         }
@@ -417,6 +423,95 @@ export function useSendChatMessage(workspaceId: string) {
         queryKey: chatKeys.messages(workspaceId, data.chat_session_id),
       });
     },
+  });
+}
+
+export function useRateAnswer(workspaceId: string, sessionId: string | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ messageId, rating }: { messageId: string; rating: -1 | 0 | 1 }) =>
+      (
+        await apiClient.post<{ message_id: string; feedback: number | null }>(
+          `/workspaces/${workspaceId}/chat/messages/${messageId}/feedback`,
+          { rating },
+        )
+      ).data,
+    onSuccess: (data) => {
+      if (!sessionId) return;
+      qc.setQueryData(chatKeys.messages(workspaceId, sessionId), (old: ChatMessage[] | undefined) =>
+        old?.map((m) => (m.id === data.message_id ? { ...m, feedback: data.feedback } : m)),
+      );
+    },
+  });
+}
+
+/* ============================== Quality ============================ */
+
+export type DriftLevel = "stable" | "moderate" | "significant" | "insufficient_data";
+
+export interface QualityReport {
+  window_days: number;
+  recent_days: number;
+  generated_at: string;
+  summary: {
+    questions: number;
+    errors: number;
+    error_rate: number | null;
+    latency_p50_ms: number | null;
+    latency_p95_ms: number | null;
+    retrieval_p95_ms: number | null;
+    generation_p95_ms: number | null;
+    answered_from_documents_rate: number | null;
+    declined_rate: number | null;
+    gated_rate: number | null;
+    follow_up_rate: number | null;
+    mean_best_similarity: number | null;
+    feedback_up: number;
+    feedback_down: number;
+    satisfaction: number | null;
+  };
+  daily: {
+    date: string;
+    questions: number;
+    errors: number;
+    latency_p95_ms: number | null;
+    declined_rate: number | null;
+    mean_best_similarity: number | null;
+    feedback_up: number;
+    feedback_down: number;
+  }[];
+  drift: {
+    question_similarity: {
+      baseline_samples: number;
+      recent_samples: number;
+      psi: number | null;
+      ks: number | null;
+      baseline_mean: number | null;
+      recent_mean: number | null;
+      level: DriftLevel;
+    };
+    decline_rate: {
+      baseline_rate: number | null;
+      recent_rate: number | null;
+      change_points: number | null;
+      level: DriftLevel;
+    };
+    content: {
+      recent_chunks: number;
+      baseline_chunks: number;
+      similarity: number | null;
+      level: DriftLevel;
+    };
+  };
+}
+
+export function useQualityReport(workspaceId: string, days: number) {
+  return useQuery({
+    queryKey: ["quality", workspaceId, days],
+    enabled: !!workspaceId,
+    retry: (count, error: any) => error?.response?.status !== 403 && count < 2,
+    queryFn: async () =>
+      (await apiClient.get<QualityReport>(`/workspaces/${workspaceId}/quality`, { params: { days } })).data,
   });
 }
 

@@ -55,6 +55,10 @@ class ChatMessagePublic(BaseModel):
     content: str
     sources: list[dict[str, object]] | None
     created_at: datetime
+    # Assistant messages only: the user's rating (1 / -1), and whether rating is possible
+    # (answers from before quality monitoring have no metrics row to attach it to).
+    feedback: int | None = None
+    feedback_enabled: bool = False
 
 
 class ChatSessionListResponse(BaseModel):

@@ -494,6 +494,19 @@ export function ChatTab({ workspaceId }: { workspaceId: string }) {
   );
 }
 
+/** Turn [1] / [2][3] markers into links the markdown renderer can style as citation badges. */
+function linkCitations(content: string): string {
+  return content.replace(/\[(\d{1,2})\](?!\()/g, "[$1](#cite-$1)");
+}
+
+function highlightSource(messageId: string, ref: number) {
+  const chip = document.querySelector<HTMLElement>(`[data-source="${messageId}-${ref}"]`);
+  if (!chip) return;
+  chip.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  chip.classList.add("ring-2", "ring-brand");
+  window.setTimeout(() => chip.classList.remove("ring-2", "ring-brand"), 1200);
+}
+
 function MessageBubble({ m }: { m: ChatMessage }) {
   if (m.role === "user") {
     return (
@@ -567,9 +580,31 @@ function MessageBubble({ m }: { m: ChatMessage }) {
               thead: ({ children }) => <thead className="bg-muted/50 border-b border-border font-semibold">{children}</thead>,
               th: ({ children }) => <th className="px-3 py-2">{children}</th>,
               td: ({ children }) => <td className="px-3 py-1.5 border-t border-border/50">{children}</td>,
+              a: ({ href, children }) => {
+                const cite = href?.match(/^#cite-(\d+)$/);
+                if (cite) {
+                  const ref = Number(cite[1]);
+                  const source = m.sources?.find((s) => s.ref === ref);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => highlightSource(m.id, ref)}
+                      title={source ? [source.document_filename, source.section].filter(Boolean).join(" · ") : undefined}
+                      className="mx-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded bg-brand/15 px-1 align-super text-[10px] font-semibold text-brand hover:bg-brand/30 transition-base"
+                    >
+                      {ref}
+                    </button>
+                  );
+                }
+                return (
+                  <a href={href} target="_blank" rel="noopener noreferrer" className="text-brand underline underline-offset-2">
+                    {children}
+                  </a>
+                );
+              },
             }}
           >
-            {m.content}
+            {linkCitations(m.content)}
           </ReactMarkdown>
         </div>
         {m.sources && m.sources.length > 0 && (
@@ -578,12 +613,22 @@ function MessageBubble({ m }: { m: ChatMessage }) {
               <button
                 key={i}
                 type="button"
-                title={s.content}
-                className="inline-flex items-center gap-1.5 text-xs font-mono bg-brand/10 hover:bg-brand/20 text-brand border border-brand/30 px-2 py-1 rounded transition-base"
+                data-source={s.ref != null ? `${m.id}-${s.ref}` : undefined}
+                title={[s.document_filename, s.section, s.content].filter(Boolean).join("\n\n")}
+                className="inline-flex max-w-full items-center gap-1.5 text-xs font-mono bg-brand/10 hover:bg-brand/20 text-brand border border-brand/30 px-2 py-1 rounded transition-base"
               >
-                <FileText size={11} />
-                {s.document_filename}
-                {s.page_number != null && <span className="opacity-80">(Pg {s.page_number})</span>}
+                {s.ref != null ? (
+                  <span className="shrink-0 font-semibold">[{s.ref}]</span>
+                ) : (
+                  <FileText size={11} className="shrink-0" />
+                )}
+                <span className="truncate">{s.document_filename}</span>
+                {s.section && (
+                  <span className="truncate opacity-80">
+                    · {s.section.split(" > ").pop()}
+                  </span>
+                )}
+                {s.page_number != null && <span className="shrink-0 opacity-80">(Pg {s.page_number})</span>}
                 <LinkIcon size={11} className="opacity-70" />
               </button>
             ))}

@@ -92,16 +92,18 @@ async def ask_chat(
         answer=result.answer,
         sources=[
             {
-                "chunk_id": source.chunk_id,
-                "document_id": source.document_id,
-                "document_filename": source.document_filename,
-                "version_number": source.version_number,
-                "page_number": source.page_number,
-                "source_type": source.source_type,
-                "score": source.score,
-                "content": source.content,
+                "ref": item.ref,
+                "chunk_id": item.chunk.chunk_id,
+                "document_id": item.chunk.document_id,
+                "document_filename": item.chunk.document_filename,
+                "version_number": item.chunk.version_number,
+                "page_number": item.chunk.page_number,
+                "source_type": item.chunk.source_type,
+                "section": item.chunk.chunk_metadata.get("section"),
+                "score": item.chunk.score,
+                "content": item.chunk.content,
             }
-            for source in result.sources
+            for item in result.sources
         ],
         retrieval_debug=result.retrieval_debug,
     )

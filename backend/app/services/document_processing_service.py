@@ -4,7 +4,7 @@ import asyncio
 import logging
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.core import storage
 from app.core.config import settings
@@ -13,7 +13,7 @@ from app.db.session import async_session_maker
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.document_version import DocumentVersion
-from app.services.chunking_service import ChunkCandidate, chunk_segments
+from app.services.chunking_service import ChunkCandidate, build_chunks
 from app.services.embedding_service import get_embedding_provider
 from app.services.parser_service import parse_document, sanitize_text
 
@@ -85,8 +85,9 @@ async def process_document(document_id: UUID) -> None:
                 }
                 for seg in parsed.segments
             ]
-            candidates = chunk_segments(
+            candidates = build_chunks(
                 raw_segments,
+                strategy=settings.CHUNK_STRATEGY,
                 chunk_size=settings.CHUNK_SIZE_CHARS,
                 overlap=settings.CHUNK_OVERLAP_CHARS,
             )
@@ -120,7 +121,8 @@ async def process_document(document_id: UUID) -> None:
             await session.flush()
 
             clean_contents = [sanitize_text(candidate.content) for candidate in candidates]
-            embeddings = await get_embedding_provider().embed_texts(clean_contents)
+            provider = get_embedding_provider()
+            embeddings = await provider.embed_texts(clean_contents)
             if len(embeddings) != len(clean_contents):
                 raise RuntimeError("embedding count does not match chunk count")
             for idx, (content, candidate, embedding) in enumerate(zip(clean_contents, candidates, embeddings, strict=True)):
@@ -130,10 +132,20 @@ async def process_document(document_id: UUID) -> None:
                         document_version_id=version.id,
                         chunk_index=idx,
                         content=content,
-                        embedding=embedding,
+                        embedding_vector=embedding,
+                        embedding_model=provider.model_name,
                         chunk_metadata=_sanitize_data(candidate.metadata) if isinstance(candidate.metadata, dict) else {},
                     )
                 )
+
+            # Search only ever reads the newest version, so older versions keep
+            # their extracted text for history but drop their chunks and vectors.
+            await session.execute(
+                delete(DocumentChunk).where(
+                    DocumentChunk.document_id == document.id,
+                    DocumentChunk.document_version_id != version.id,
+                )
+            )
 
             document.status = "ready"
             document.error_message = None

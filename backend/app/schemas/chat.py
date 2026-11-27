@@ -14,12 +14,14 @@ class ChatAskRequest(BaseModel):
 
 
 class ChatSourcePublic(BaseModel):
+    ref: int | None = None  # the [n] citation number in the answer
     chunk_id: UUID
     document_id: UUID
     document_filename: str
     version_number: int
     page_number: int | None = None
     source_type: str | None = None
+    section: str | None = None
     score: float
     content: str
 

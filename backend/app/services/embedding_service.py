@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import threading
 from abc import ABC, abstractmethod
+from typing import Any
 
-from app.core.config import settings
+from app.core.config import EMBEDDING_DIMENSION, settings
 from app.core.errors import EmbeddingServiceError
 from app.core.http import UpstreamError, request_json
 
@@ -117,11 +120,58 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
         return vectors
 
 
+class LocalEmbeddingProvider(EmbeddingProvider):
+    """CPU embeddings with fastembed (ONNX), for on-prem or offline deployments.
+
+    Requires ``pip install -r requirements-local.txt``. The model (about 210 MB
+    for bge-base-en-v1.5) downloads once into EMBEDDING_CACHE_DIR. Inference
+    runs in a worker thread so it never blocks the event loop.
+    """
+
+    _models: dict[str, Any] = {}
+    _lock = threading.Lock()
+
+    def __init__(self, model_name: str, dimension: int, cache_dir: str | None = None) -> None:
+        self.model_name = model_name
+        self.dimension = dimension
+        self.cache_dir = cache_dir
+
+    def _model(self) -> Any:
+        with self._lock:
+            if self.model_name not in self._models:
+                try:
+                    from fastembed import TextEmbedding
+                except ImportError as exc:
+                    raise EmbeddingServiceError(
+                        "EMBEDDING_PROVIDER=local needs fastembed: pip install -r requirements-local.txt"
+                    ) from exc
+                self._models[self.model_name] = TextEmbedding(model_name=self.model_name, cache_dir=self.cache_dir)
+            return self._models[self.model_name]
+
+    def _embed_sync(self, texts: list[str]) -> list[list[float]]:
+        vectors = [[float(x) for x in vec] for vec in self._model().embed(texts)]
+        if any(len(v) != self.dimension for v in vectors):
+            raise EmbeddingServiceError(f"{self.model_name} does not produce {self.dimension}-dim vectors")
+        return vectors
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        return await asyncio.to_thread(self._embed_sync, texts)
+
+
 def get_embedding_provider() -> EmbeddingProvider:
-    if settings.GEMINI_API_KEY:
+    choice = settings.EMBEDDING_PROVIDER
+    if choice == "auto":
+        choice = "gemini" if settings.GEMINI_API_KEY else "deterministic"
+    if choice == "gemini":
+        if not settings.GEMINI_API_KEY:
+            raise EmbeddingServiceError("EMBEDDING_PROVIDER=gemini needs GEMINI_API_KEY")
         return GeminiEmbeddingProvider(
             api_key=settings.GEMINI_API_KEY,
             base_url=settings.GEMINI_API_BASE_URL,
-            dimension=settings.EMBEDDING_DIMENSION,
+            dimension=EMBEDDING_DIMENSION,
         )
-    return DeterministicEmbeddingProvider(dimension=settings.EMBEDDING_DIMENSION)
+    if choice == "local":
+        return LocalEmbeddingProvider(settings.LOCAL_EMBEDDING_MODEL, EMBEDDING_DIMENSION, settings.EMBEDDING_CACHE_DIR)
+    return DeterministicEmbeddingProvider(dimension=EMBEDDING_DIMENSION)

@@ -77,12 +77,15 @@ export interface ChatSession {
 }
 
 export interface ChatSource {
+  /** The [n] number used for this source in the answer text. */
+  ref?: number | null;
   chunk_id: string;
   document_id: string;
   document_filename: string;
   version_number: number;
   page_number: number | null;
   source_type: string | null;
+  section?: string | null;
   score: number;
   content: string;
   // Compatibility aliases.

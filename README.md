@@ -29,6 +29,7 @@ It's built as two independently deployable pieces: a FastAPI backend that owns a
 - [Project layout](#project-layout)
 - [Running it locally](#running-it-locally)
 - [Testing](#testing)
+- [Evaluation](#evaluation)
 - [Configuration reference](#configuration-reference)
 - [Deploying](#deploying)
 - [License](#license)
@@ -42,8 +43,12 @@ It's built as two independently deployable pieces: a FastAPI backend that owns a
 | Workspaces | Isolated containers for documents, chats, members and audit history. Users can belong to several. |
 | Document ingestion | PDF, PNG, JPG, WEBP, TXT, MD, CSV, JSON and log files are parsed, chunked and embedded automatically after upload. |
 | OCR fallback | Pages with little or no extractable text run through Gemini Vision first, then Tesseract, so scanned pages and screenshots still get indexed. |
-| RAG chat | Questions are answered from retrieved chunks only. Greetings and general-knowledge questions skip retrieval and are answered directly, without fake citations. |
-| Hybrid retrieval | Cosine similarity over embeddings blended with lexical keyword overlap, with an optional Cohere rerank pass on the top candidates. |
+| RAG chat | Answers come from retrieved passages, with numbered inline citations (`[1]`, `[2]`) linked to the source file and section. Greetings and general questions are answered without citations. |
+| Answerability | Two stages: questions with no similar passage at all get no context, so the model cannot improvise from unrelated text; borderline ones are judged by the model, which must decline rather than guess. |
+| Conversation memory | Recent turns are sent to the model, and follow-ups such as "what about its payload?" are rewritten into standalone questions before retrieval. |
+| Hybrid retrieval | pgvector similarity search (HNSW index) and Postgres full-text search, merged with Reciprocal Rank Fusion, then an optional Cohere rerank of the top candidates. |
+| Structure-aware chunking | Documents are split on headings, paragraphs, tables and sentences, and every chunk carries its section path (e.g. `Handbook > Leave > Sick leave`), shown on chat citations. |
+| Swappable embeddings | Gemini in the cloud, or a local CPU model (`bge-base-en-v1.5`) for on-prem and offline deployments. Each vector records the model that made it, so models are never mixed. |
 | Document versioning | Retrying or re-indexing a document creates a new version; retrieval always reads from the latest ready version. |
 | Share links | Per-document, token-based links with an expiry time and an optional max-use count. No account needed to open one. |
 | Role-based access | Four roles per workspace (owner, analyst, reviewer, guest), each mapped to a fixed permission set enforced on every endpoint. |
@@ -70,7 +75,7 @@ flowchart LR
         WS[Workspaces & RBAC]
         DOC[Document service]
         PROC[Background processing<br/>parse -> chunk -> embed]
-        RET[Retrieval<br/>vector + lexical + rerank]
+        RET[Retrieval<br/>pgvector + full-text<br/>RRF + rerank]
         CHAT[Chat service]
     end
 
@@ -117,8 +122,9 @@ sequenceDiagram
         B->>L: Ask directly, no context
     else Needs document context
         B->>R: retrieve_relevant_chunks(question)
-        R->>D: Fetch latest-version chunks + embeddings
-        R->>R: Cosine similarity + keyword overlap
+        R->>D: HNSW vector search (top 30)
+        R->>D: Full-text search (top 30)
+        R->>R: Reciprocal Rank Fusion
         opt Cohere key configured
             R->>R: Rerank top candidates
         end
@@ -154,8 +160,10 @@ sequenceDiagram
 | SQLAlchemy 2.x (async) + asyncpg | ORM and Postgres driver |
 | Alembic | Schema migrations, run automatically on startup |
 | PostgreSQL (Supabase) | Primary datastore, with row-level security enabled |
+| pgvector + Postgres full-text search | Vector similarity (HNSW index) and keyword search inside the database |
 | PyMuPDF + Pillow + Pytesseract | PDF parsing and local OCR |
-| Gemini | Text embeddings and vision-based OCR for scanned pages |
+| Gemini | 768-dim text embeddings and vision-based OCR for scanned pages |
+| fastembed (optional) | Local CPU embeddings for on-prem deployments |
 | Groq (LLaMA / GPT-OSS) | Chat completions |
 | Cohere | Optional reranking of retrieved chunks |
 | PyJWT + bcrypt | Access/refresh token auth, password hashing |
@@ -306,6 +314,74 @@ npm run build
 
 GitHub Actions runs all of the above on every push and pull request (`.github/workflows/ci.yml`).
 
+## Evaluation
+
+Retrieval quality is measured, not assumed. [`backend/eval`](backend/eval/README.md) runs the real
+upload → chunk → embed → retrieve pipeline over a synthetic 8-document corpus and 93 labelled questions
+(78 answerable, 15 the documents cannot answer), then compares configurations that each change one setting.
+Full results: [RESULTS.md](backend/eval/RESULTS.md).
+
+| Configuration | Hit@1 | Hit@5 | MRR@10 | Out-of-scope AUROC |
+|---|---|---|---|---|
+| **Production now**: structured chunks, pgvector + full-text (RRF), Cohere rerank | **97.4–98.7%** | **98.7–100%** | **0.981–0.994** | **0.911–0.949** |
+| Same, without rerank | 92.3–93.6% | 98.7% | 0.953–0.959 | 0.918–0.921 |
+| Vector search only | 93.6% | 100% | 0.968 | 0.922 |
+| Full-text search only | 79.5% | 94.9% | 0.853 | n/a |
+| Fixed 1200-char chunks instead of structured | 71.8% | 98.7% | 0.840 | 0.724 |
+| *Before Phase 3*: 128-dim vectors in Python, token overlap, fixed chunks, rerank | 92.3% | 98.7% | 0.955 | 0.887 |
+
+Hit@k: the answer-bearing passage is in the top k. MRR: average of 1 / rank of that passage.
+Out-of-scope AUROC: how well the best similarity score separates answerable questions from ones the
+documents cannot answer (0.5 = no signal, 1.0 = perfect).
+
+What the numbers show:
+
+- **Structure-aware chunking is the biggest single win.** Splitting on headings and sentences, and
+  prefixing each chunk with its section path, beats fixed windows by 21.8 points of Hit@1 on the same
+  retrieval setup.
+- **Full-text search needs a lower weight.** It is weak on paraphrased questions ("I'm about to become a
+  mother" vs. "parental leave"), so equal-weight fusion scored 89.7%. Halving its weight in the fusion
+  gives 93.6% while keeping its wins on exact names and numbers. That weight was chosen on this question
+  set, so treat it as tuned, not independently validated.
+- **Reranking still adds 4–5 points** on top; the production setup misses 1–2 of 78 questions.
+- **Ranges come from two runs.** Equal-scoring chunks were originally tie-broken by their random IDs,
+  so re-uploading the same documents could flip one question. Ties are now broken by filename and
+  chunk position, which makes rankings repeatable.
+- **Out-of-scope detection is reliable without the reranker.** The best cosine similarity alone reaches
+  AUROC 0.92, so the system can still decline unanswerable questions when Cohere is rate-limited.
+
+### Answer quality
+
+End-to-end answers (retrieval, gating and generation with Groq `gpt-oss-120b`) were graded by an LLM judge on
+15 answerable and 15 unanswerable questions, using the setup without rerank:
+
+| Metric | Result |
+|---|---|
+| Correctness (correct = 1, partial = 0.5) | 93.3% (13 correct, 2 partial, 0 wrong) |
+| Faithfulness: every claim supported by the cited passages | 100% |
+| Answerable questions wrongly declined | 0% |
+| Unanswerable questions correctly declined | 100% |
+
+The two partial answers were right but left out a detail from the reference answer. The judge is the same model
+as the generator, which can be lenient, so these numbers are best used to compare changes over time.
+
+### Scaling: vector search
+
+[`scripts/benchmark_vector_search.py`](backend/scripts/benchmark_vector_search.py) compares the old design
+(load every vector into Python and loop) with search inside Postgres. Full table: [BENCHMARK.md](backend/eval/BENCHMARK.md).
+
+| Chunks | Old: Python loop | Old: data moved per question | pgvector exact scan |
+|---|---|---|---|
+| 1,000 | 242 ms | 3 MB | 4 ms |
+| 10,000 | 1,795 ms | 31 MB | 45 ms |
+| 25,000 | 2,070 ms | 77 MB | 116 ms |
+
+Moving search into the database is about 18x faster at 25k chunks and stops shipping every vector to the
+app on every question. The HNSW index did **not** help at this scale on the free-tier database: on random
+vectors (its worst case) its recall was low and, with little memory available, it was slower than an exact
+scan. Exact search is fast enough for workspaces of this size; validating HNSW on real embeddings at larger
+scale is the open item.
+
 ## Configuration reference
 
 Every setting below lives in [`backend/app/core/config.py`](backend/app/core/config.py) and has a matching entry in `backend/.env.example`.
@@ -320,10 +396,16 @@ Every setting below lives in [`backend/app/core/config.py`](backend/app/core/con
 | `GEMINI_API_KEY` | empty | Enables real embeddings and vision OCR. If unset, hash-based vectors are used for offline development only, and the server logs a warning. |
 | `GROQ_API_KEY` | empty | Required when `LLM_PROVIDER=groq` |
 | `ENABLE_OCR` | `false` | Runs OCR on PDF pages with little extractable text |
-| `CHUNK_SIZE_CHARS` / `CHUNK_OVERLAP_CHARS` | `1200` / `200` | Chunking window for embeddings |
-| `RETRIEVAL_TOP_K` | `5` | Chunks returned to the LLM per question |
-| `RETRIEVAL_MIN_SCORE` | `0.02` | Minimum hybrid score to keep a chunk |
-| `RETRIEVAL_LEXICAL_WEIGHT` | `0.25` | Weight given to keyword overlap vs. cosine similarity |
+| `CHUNK_SIZE_CHARS` / `CHUNK_OVERLAP_CHARS` | `1200` / `200` | Maximum chunk size and overlap |
+| `CHUNK_STRATEGY` | `structured` | `structured` (headings, paragraphs, sentences) or `fixed` (character windows) |
+| `EMBEDDING_PROVIDER` | `auto` | `auto` (Gemini if a key is set), `gemini`, `local` (needs `requirements-local.txt`) or `deterministic` (offline dev) |
+| `RETRIEVAL_TOP_K` | `5` | Chunks given to the LLM per question |
+| `RETRIEVAL_MODE` | `hybrid` | `hybrid` (vector + full-text, fused with RRF), `vector` or `keyword` |
+| `RETRIEVAL_CANDIDATES` / `RETRIEVAL_RRF_K` | `30` / `60` | Candidates per search before fusion, and the RRF damping constant |
+| `RETRIEVAL_KEYWORD_WEIGHT` | `0.5` | Weight of the full-text ranking relative to vector ranking in the fusion |
+| `ANSWERABILITY_MIN_SIMILARITY` | `0.60` | Below this best cosine similarity, no passages are sent to the model |
+| `CHAT_HISTORY_MESSAGES` | `6` | Previous messages included as conversation context |
+| `GROQ_CONDENSE_MODEL` | `llama-3.1-8b-instant` | Small model that rewrites follow-up questions for retrieval |
 | `COHERE_API_KEY` | empty | Optional reranking pass over the top 20 candidates |
 | `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` | empty | Leave blank to store files on local disk instead |
 | `MAX_UPLOAD_SIZE_MB` | `25` | Per-file upload limit |
@@ -340,6 +422,18 @@ Every setting below lives in [`backend/app/core/config.py`](backend/app/core/con
 2. Build command: `pip install -r requirements.txt`
 3. Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
 4. Set `DATABASE_URL` to Supabase's **pooler** connection string on port `6543`, not the direct connection on `5432`. Render's network doesn't support the IPv6 that Supabase's direct connection needs.
+
+**Upgrading an existing deployment to pgvector**
+
+The migration enables pgvector and adds the new columns automatically on startup. Existing documents keep working through full-text search, but need their vectors rebuilt once:
+
+```bash
+cd backend
+python -m scripts.reindex_documents --dry-run   # see what will be reprocessed
+python -m scripts.reindex_documents             # rebuild chunks and 768-dim vectors
+```
+
+The old `EMBEDDING_DIMENSION`, `RETRIEVAL_MIN_SCORE` and `RETRIEVAL_LEXICAL_WEIGHT` variables are no longer read and can be removed from `.env` and Render.
 5. Add `GEMINI_API_KEY`, `GROQ_API_KEY`, `LLM_PROVIDER=groq`, `JWT_SECRET`, `CORS_ORIGINS`, `PYTHON_VERSION=3.11.0`, `PYTHONUNBUFFERED=1`.
 
 Render's free tier spins the service down after inactivity. A cold start takes 30 to 60 seconds; hit `GET /api/v1/health` to wake it up.

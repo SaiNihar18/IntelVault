@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Local CPU embeddings for on-prem / offline deployments (EMBEDDING_PROVIDER=local).
+# Not needed on Render; adds onnxruntime and downloads a ~210 MB model on first use.
+fastembed>=0.5,<1.0

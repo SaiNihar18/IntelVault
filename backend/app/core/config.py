@@ -2,7 +2,7 @@ import json
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -13,6 +13,11 @@ _BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
 # INTELVAULT_ENV_FILE lets tests and containers point at a different env file;
 # setting it to an empty string disables .env loading entirely.
 _ENV_FILE = os.environ.get("INTELVAULT_ENV_FILE", str(_BACKEND_ROOT / ".env")) or None
+
+# Vector size of document_chunks.embedding_vector. It is part of the database
+# schema (pgvector columns and HNSW indexes need a fixed size), so it is a
+# constant rather than a setting; changing it needs a migration and a reindex.
+EMBEDDING_DIMENSION = 768
 
 
 class Settings(BaseSettings):
@@ -49,7 +54,14 @@ class Settings(BaseSettings):
     FILE_STORAGE_ROOT: str = str(_BACKEND_ROOT / "storage")
     CHUNK_SIZE_CHARS: int = 1200
     CHUNK_OVERLAP_CHARS: int = 200
-    EMBEDDING_DIMENSION: int = 128
+    # "structured" splits on headings, paragraphs and sentences and prefixes each
+    # chunk with its section path; "fixed" is plain fixed-size character windows.
+    CHUNK_STRATEGY: Literal["structured", "fixed"] = "structured"
+    # "auto" uses Gemini when GEMINI_API_KEY is set, else hash vectors (dev only).
+    # "local" runs BAAI/bge-base-en-v1.5 on CPU via fastembed (requirements-local.txt).
+    EMBEDDING_PROVIDER: Literal["auto", "gemini", "local", "deterministic"] = "auto"
+    LOCAL_EMBEDDING_MODEL: str = "BAAI/bge-base-en-v1.5"
+    EMBEDDING_CACHE_DIR: str | None = None
     ENABLE_OCR: bool = False
     OCR_MIN_PAGE_TEXT_CHARS: int = 40
     OCR_LANG: str = "eng"
@@ -67,10 +79,24 @@ class Settings(BaseSettings):
     GROQ_MAX_RETRIES: int = 3
     GROQ_RETRY_BASE_DELAY_SECONDS: float = 1.0
     GROQ_REQUEST_TIMEOUT_SECONDS: float = 60.0
+    # Small, fast model used to rewrite follow-up questions into standalone ones.
+    GROQ_CONDENSE_MODEL: str = "llama-3.1-8b-instant"
+    # Previous messages of the session given to the model as conversation context.
+    CHAT_HISTORY_MESSAGES: int = 6
+    # If the best cosine similarity between the question and any retrieved passage
+    # is below this, no passages are sent: the question is treated as unrelated to
+    # the documents. Calibrated in eval/RESULTS.md (no answerable question scored lower).
+    ANSWERABILITY_MIN_SIMILARITY: float = 0.60
     PUBLIC_API_BASE_URL: str = "http://127.0.0.1:8000"
     RETRIEVAL_TOP_K: int = 5
-    RETRIEVAL_MIN_SCORE: float = 0.02
-    RETRIEVAL_LEXICAL_WEIGHT: float = 0.25
+    # hybrid = vector + full-text search merged with Reciprocal Rank Fusion
+    RETRIEVAL_MODE: Literal["hybrid", "vector", "keyword"] = "hybrid"
+    RETRIEVAL_CANDIDATES: int = 30
+    RETRIEVAL_RRF_K: int = 60
+    # Weight of the full-text ranking relative to the vector ranking in the fusion.
+    # 0.5 measured best in eval/RESULTS.md: full-text search is weak on paraphrased
+    # questions but still wins exact names and numbers.
+    RETRIEVAL_KEYWORD_WEIGHT: float = 0.5
     COHERE_API_KEY: str | None = None
     COHERE_RERANK_MODEL: str = "rerank-english-v3.0"
 
@@ -136,13 +162,6 @@ class Settings(BaseSettings):
             raise ValueError("CHUNK_OVERLAP_CHARS must be >= 0")
         return v
 
-    @field_validator("EMBEDDING_DIMENSION")
-    @classmethod
-    def validate_embedding_dimension(cls, v: int) -> int:
-        if v < 8:
-            raise ValueError("EMBEDDING_DIMENSION must be >= 8")
-        return v
-
     @field_validator("OCR_MIN_PAGE_TEXT_CHARS")
     @classmethod
     def validate_ocr_min_page_text_chars(cls, v: int) -> int:
@@ -199,25 +218,25 @@ class Settings(BaseSettings):
             raise ValueError("MAX_UPLOAD_SIZE_MB must be between 1 and 200")
         return v
 
+    @field_validator("RETRIEVAL_CANDIDATES")
+    @classmethod
+    def validate_retrieval_candidates(cls, v: int) -> int:
+        if v < 5 or v > 200:
+            raise ValueError("RETRIEVAL_CANDIDATES must be between 5 and 200")
+        return v
+
+    @field_validator("RETRIEVAL_KEYWORD_WEIGHT")
+    @classmethod
+    def validate_retrieval_keyword_weight(cls, v: float) -> float:
+        if v < 0 or v > 2:
+            raise ValueError("RETRIEVAL_KEYWORD_WEIGHT must be between 0 and 2")
+        return v
+
     @field_validator("RETRIEVAL_TOP_K")
     @classmethod
     def validate_retrieval_top_k(cls, v: int) -> int:
         if v < 1 or v > 20:
             raise ValueError("RETRIEVAL_TOP_K must be between 1 and 20")
-        return v
-
-    @field_validator("RETRIEVAL_MIN_SCORE")
-    @classmethod
-    def validate_retrieval_min_score(cls, v: float) -> float:
-        if v < -1 or v > 1:
-            raise ValueError("RETRIEVAL_MIN_SCORE must be between -1 and 1")
-        return v
-
-    @field_validator("RETRIEVAL_LEXICAL_WEIGHT")
-    @classmethod
-    def validate_retrieval_lexical_weight(cls, v: float) -> float:
-        if v < 0 or v > 1:
-            raise ValueError("RETRIEVAL_LEXICAL_WEIGHT must be between 0 and 1")
         return v
 
 

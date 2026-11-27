@@ -31,11 +31,13 @@ os.environ.update(
         "SUPABASE_SERVICE_KEY": "",
         "FILE_STORAGE_ROOT": tempfile.mkdtemp(prefix="intelvault-test-"),
         "ENABLE_OCR": "false",
-        "EMBEDDING_DIMENSION": "64",
         "RATE_LIMIT_ENABLED": "false",
         "TRUSTED_PROXY_HOPS": "0",
         "CORS_ORIGINS": "http://frontend.test",
         "MAX_UPLOAD_SIZE_MB": "1",
+        # Hash embeddings have no semantic similarity, so the answerability gate is
+        # disabled by default; tests that cover it set the threshold explicitly.
+        "ANSWERABILITY_MIN_SIMILARITY": "-1",
         "LOG_LEVEL": "WARNING",
     }
 )

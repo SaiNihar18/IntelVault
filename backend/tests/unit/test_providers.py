@@ -10,7 +10,11 @@ from app.core.config import settings
 from app.core.errors import EmbeddingServiceError, LLMServiceError
 from app.core.http import UpstreamError, request_json
 from app.services.embedding_service import GeminiEmbeddingProvider
-from app.services.llm_service import GroqChatProvider, _clean_llm_response
+from app.services.llm_service import (
+    ChatTurn,
+    GroqChatProvider,
+    _clean_llm_response,
+)
 
 
 @pytest.fixture
@@ -104,15 +108,37 @@ async def test_gemini_batches_large_inputs(mock_http):
     assert len(calls) == 2
 
 
-async def test_groq_answer_is_cleaned(mock_http, monkeypatch):
+async def test_groq_structured_answer(mock_http, monkeypatch):
     monkeypatch.setattr(settings, "GROQ_API_KEY", "groq-key")
     calls, responses = mock_http
-    responses.append(
-        httpx.Response(200, json={"choices": [{"message": {"content": "Revenue grew 12% 【source】 ."}}]})
-    )
+    content = json.dumps({"answer": "Revenue grew 12% 【x】 [1].", "used_context": True, "citations": [1]})
+    responses.append(httpx.Response(200, json={"choices": [{"message": {"content": content}}]}))
     answer = await GroqChatProvider().generate_answer("q", ["ctx"])
-    assert answer == "Revenue grew 12%."
+    assert answer.text == "Revenue grew 12% [1]."
+    assert answer.used_context and answer.citations == [1]
+    sent = json.loads(calls[0].content)
+    assert sent["response_format"] == {"type": "json_object"}
     assert calls[0].headers["Authorization"] == "Bearer groq-key"
+
+
+async def test_groq_falls_back_to_plain_text_when_json_mode_fails(mock_http, monkeypatch):
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "groq-key")
+    calls, responses = mock_http
+    responses += [
+        httpx.Response(400, json={"error": {"code": "json_validate_failed"}}),
+        httpx.Response(200, json={"choices": [{"message": {"content": "Plain answer [2]."}}]}),
+    ]
+    answer = await GroqChatProvider().generate_answer("q", ["a", "b"])
+    assert answer.text == "Plain answer [2]." and answer.citations == [2]
+    assert "response_format" not in json.loads(calls[1].content)
+
+
+async def test_condense_failure_keeps_original_question(mock_http, monkeypatch):
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "groq-key")
+    _, responses = mock_http
+    responses += [httpx.Response(500)] * (settings.GROQ_MAX_RETRIES + 1)
+    history = [ChatTurn("user", "Tell me about the Atlas X7"), ChatTurn("assistant", "It is a robot arm.")]
+    assert await GroqChatProvider().condense_question(history, "What about its payload?") == "What about its payload?"
 
 
 async def test_groq_outage_raises_service_error(mock_http, monkeypatch):

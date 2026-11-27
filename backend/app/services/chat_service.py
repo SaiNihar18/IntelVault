@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -15,8 +14,13 @@ from app.models.document import Document
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.services import audit_service
-from app.services.llm_service import get_chat_completion_provider
+from app.services.llm_service import ChatTurn, get_chat_completion_provider
 from app.services.retrieval_service import RetrievedChunk, retrieve_relevant_chunks
+
+# A question and its answer are saved in one transaction, so they share the same
+# created_at (Postgres now() is the transaction start). Break the tie so the
+# answer always sorts after its question.
+_ANSWER_AFTER_QUESTION = case((ChatMessage.role == "assistant", 1), else_=0)
 
 
 class ChatSessionNotFoundError(IntelVaultError):
@@ -29,7 +33,7 @@ class ChatTurnResult:
     chat_session: ChatSession
     user_message: ChatMessage
     assistant_message: ChatMessage
-    sources: list[RetrievedChunk]
+    sources: list[CitedSource]
     answer: str
     retrieval_debug: dict[str, object] | None
 
@@ -71,6 +75,46 @@ async def _create_chat_session(
     return chat_session
 
 
+GREETINGS = frozenset(
+    {"hi", "hello", "hey", "hey there", "yo", "greetings", "good morning", "good afternoon", "good evening"}
+)
+
+
+@dataclass(slots=True)
+class CitedSource:
+    ref: int  # the [n] number used in the answer text
+    chunk: RetrievedChunk
+
+
+async def _recent_history(session: AsyncSession, chat_session_id: UUID) -> list[ChatTurn]:
+    """The last few messages of the session, oldest first, as conversation context."""
+    limit = settings.CHAT_HISTORY_MESSAGES
+    if limit <= 0:
+        return []
+    rows = await session.execute(
+        select(ChatMessage.role, ChatMessage.content)
+        .where(ChatMessage.chat_session_id == chat_session_id)
+        .order_by(ChatMessage.created_at.desc(), _ANSWER_AFTER_QUESTION.desc())
+        .limit(limit)
+    )
+    return [ChatTurn(role=role, content=content) for role, content in reversed(rows.all())]
+
+
+def _passage(chunk: RetrievedChunk) -> str:
+    where = chunk.document_filename
+    section = chunk.chunk_metadata.get("section")
+    if section:
+        where += f" - {section}"
+    if chunk.page_number:
+        where += f" (page {chunk.page_number})"
+    return f"Source: {where}\n{chunk.content}"
+
+
+def _best_similarity(chunks: list[RetrievedChunk]) -> float | None:
+    scores = [c.vector_score for c in chunks if c.vector_score is not None]
+    return max(scores) if scores else None
+
+
 async def ask_question(
     session: AsyncSession,
     *,
@@ -83,6 +127,7 @@ async def ask_question(
 ) -> ChatTurnResult:
     if chat_session_id is None:
         chat_session = await _create_chat_session(session, workspace_id=workspace_id, user=user, title=question)
+        history: list[ChatTurn] = []
     else:
         chat_session = await _get_chat_session(
             session,
@@ -90,8 +135,8 @@ async def ask_question(
             chat_session_id=chat_session_id,
             user_id=user.id,
         )
+        history = await _recent_history(session, chat_session.id)
 
-    # Fetch referenced documents metadata if document_ids are provided
     user_sources = []
     if document_ids:
         doc_result = await session.execute(
@@ -100,89 +145,89 @@ async def ask_question(
                 Document.workspace_id == workspace_id,
             )
         )
-        db_docs = doc_result.scalars().all()
-        for doc in db_docs:
-            user_sources.append({
-                "document_id": str(doc.id),
-                "document_filename": doc.filename,
-            })
+        for doc in doc_result.scalars().all():
+            user_sources.append({"document_id": str(doc.id), "document_filename": doc.filename})
 
     user_message = ChatMessage(
         chat_session_id=chat_session.id,
         role="user",
         content=question,
-        sources=user_sources if user_sources else None,
+        sources=user_sources or None,
     )
     session.add(user_message)
     await session.flush()
 
-    # Fetch workspace metadata
-    workspace_result = await session.execute(
-        select(Workspace).where(Workspace.id == workspace_id)
-    )
-    db_workspace = workspace_result.scalar_one_or_none()
-    workspace_name = db_workspace.name if db_workspace else "Unknown"
+    workspace = (await session.execute(select(Workspace).where(Workspace.id == workspace_id))).scalar_one_or_none()
+    workspace_name = workspace.name if workspace else "Unknown"
+    document_count = (
+        await session.execute(select(func.count(Document.id)).where(Document.workspace_id == workspace_id))
+    ).scalar() or 0
 
-    doc_count_result = await session.execute(
-        select(func.count(Document.id)).where(Document.workspace_id == workspace_id)
-    )
-    document_count = doc_count_result.scalar() or 0
+    provider = get_chat_completion_provider()
+    is_greeting = question.lower().strip().rstrip("?.!") in GREETINGS
 
-    # Greeting detection to skip retrieval entirely
-    clean_q = question.lower().strip().rstrip("?.!")
-    is_greeting = clean_q in {
-        "hi", "hello", "hey", "hey there", "yo", "greetings",
-        "good morning", "good afternoon", "good evening"
-    }
-
-    if is_greeting:
-        sources = []
-        context_blocks = []
-    else:
-        sources = await retrieve_relevant_chunks(
+    retrieval_question = question
+    retrieved: list[RetrievedChunk] = []
+    best_similarity: float | None = None
+    gated = False
+    if not is_greeting:
+        # "What about the Mini?" retrieves nothing useful on its own; rewrite it
+        # with the conversation into a standalone question first.
+        if history:
+            retrieval_question = await provider.condense_question(history, question)
+        retrieved = await retrieve_relevant_chunks(
             session,
             workspace_id=workspace_id,
-            question=question,
+            question=retrieval_question,
             top_k=settings.RETRIEVAL_TOP_K,
-            min_score=settings.RETRIEVAL_MIN_SCORE,
             document_ids=document_ids,
         )
-        context_blocks = [
-            f"Document: {source.document_filename}\nPage: {source.page_number or 'n/a'}\nContent: {source.content}"
-            for source in sources
-        ]
+        best_similarity = _best_similarity(retrieved)
+        # Stage 1 of answerability: if nothing is even loosely similar, send no
+        # passages, so the model cannot stitch an answer together from unrelated
+        # text. Borderline cases are left to the model's instructions (stage 2).
+        gated = (
+            not document_ids
+            and best_similarity is not None
+            and best_similarity < settings.ANSWERABILITY_MIN_SIMILARITY
+        )
 
-    answer = await get_chat_completion_provider().generate_answer(
+    passages_for_model = [] if gated else retrieved
+    generated = await provider.generate_answer(
         question,
-        context_blocks,
+        [_passage(c) for c in passages_for_model],
         workspace_name=workspace_name,
-        document_count=document_count
+        document_count=document_count,
+        history=history,
     )
 
-    # Post-process response to clear citations if answered out-of-context or is greeting
-    if "[no_context_used]" in answer.lower():
-        sources = []
-        answer = re.sub(r"\[NO_CONTEXT_USED\]", "", answer, flags=re.IGNORECASE).strip()
-
-    if "not available within the current workspace documents" in answer.lower():
-        sources = []
+    cited: list[CitedSource] = []
+    if generated.used_context and passages_for_model:
+        refs = generated.citations or list(range(1, len(passages_for_model) + 1))
+        cited = [CitedSource(ref=n, chunk=passages_for_model[n - 1]) for n in refs]
+    answer = generated.text
 
     retrieval_debug: dict[str, object] | None = None
     if debug_retrieval:
         retrieval_debug = {
             "top_k": settings.RETRIEVAL_TOP_K,
-            "min_score": settings.RETRIEVAL_MIN_SCORE,
-            "lexical_weight": settings.RETRIEVAL_LEXICAL_WEIGHT,
-            "selected_count": len(sources),
-            "selected": [
+            "mode": settings.RETRIEVAL_MODE,
+            "reranked": bool(settings.COHERE_API_KEY),
+            "retrieval_question": retrieval_question,
+            "best_similarity": best_similarity,
+            "answerability_threshold": settings.ANSWERABILITY_MIN_SIMILARITY,
+            "gated": gated,
+            "used_context": generated.used_context,
+            "retrieved": [
                 {
-                    "chunk_id": str(source.chunk_id),
-                    "document_id": str(source.document_id),
-                    "score": source.score,
-                    "vector_score": source.vector_score,
-                    "lexical_score": source.lexical_score,
+                    "chunk_id": str(c.chunk_id),
+                    "document_id": str(c.document_id),
+                    "score": c.score,
+                    "vector_score": c.vector_score,
+                    "lexical_score": c.lexical_score,
+                    "rerank_score": c.rerank_score,
                 }
-                for source in sources
+                for c in retrieved
             ],
         }
 
@@ -192,15 +237,17 @@ async def ask_question(
         content=answer,
         sources=[
             {
-                "chunk_id": str(source.chunk_id),
-                "document_id": str(source.document_id),
-                "document_filename": source.document_filename,
-                "version_number": source.version_number,
-                "page_number": source.page_number,
-                "source_type": source.source_type,
-                "score": source.score,
+                "ref": item.ref,
+                "chunk_id": str(item.chunk.chunk_id),
+                "document_id": str(item.chunk.document_id),
+                "document_filename": item.chunk.document_filename,
+                "version_number": item.chunk.version_number,
+                "page_number": item.chunk.page_number,
+                "source_type": item.chunk.source_type,
+                "section": item.chunk.chunk_metadata.get("section"),
+                "score": item.chunk.score,
             }
-            for source in sources
+            for item in cited
         ],
     )
     session.add(assistant_message)
@@ -211,7 +258,10 @@ async def ask_question(
         actor_user_id=user.id,
         chat_session_id=chat_session.id,
         event_metadata={
-            "sources_count": len(sources),
+            "sources_count": len(cited),
+            "used_context": generated.used_context,
+            "gated": gated,
+            "follow_up_rewritten": retrieval_question != question,
         },
     )
     await session.commit()
@@ -223,7 +273,7 @@ async def ask_question(
         chat_session=chat_session,
         user_message=user_message,
         assistant_message=assistant_message,
-        sources=sources,
+        sources=cited,
         answer=answer,
         retrieval_debug=retrieval_debug,
     )
@@ -267,7 +317,7 @@ async def list_chat_messages(
     result = await session.execute(
         select(ChatMessage)
         .where(ChatMessage.chat_session_id == chat_session.id)
-        .order_by(ChatMessage.created_at.asc())
+        .order_by(ChatMessage.created_at.asc(), _ANSWER_AFTER_QUESTION.asc())
         .limit(safe_limit)
     )
     return list(result.scalars().all())

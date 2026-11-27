@@ -25,3 +25,5 @@ yarn-debug.log*
 yarn-error.log*
 .gemini/
 .kiro/
+# Local developer tooling (not part of the project)
+/.localdev/

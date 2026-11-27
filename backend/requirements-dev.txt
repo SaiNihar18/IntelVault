@@ -3,3 +3,7 @@
 pytest>=8.3.0,<10.0.0
 pytest-asyncio>=1.0.0,<2.0.0
 ruff>=0.8.0,<1.0.0
+
+# Evaluation harness (backend/eval)
+numpy>=2.0,<3.0
+pandas>=2.2,<4.0

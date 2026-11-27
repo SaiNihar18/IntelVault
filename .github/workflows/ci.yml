@@ -51,6 +51,11 @@ jobs:
       - name: Tests
         run: pytest -q
 
+      - name: Evaluation harness smoke test (offline, no API keys)
+        env:
+          EVAL_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/intelvault_test
+        run: python -m eval.run --offline --configs baseline --answers 3 --output-dir /tmp/eval-results
+
   frontend:
     name: Frontend (typecheck + build)
     runs-on: ubuntu-latest
